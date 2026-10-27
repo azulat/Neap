@@ -1,0 +1,93 @@
+[package]
+name = "neap"
+version = "0.1.0"
+edition = "2021"
+authors = ["Neap Contributors"]
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "Neap"
+path = "src/main.rs"
+
+[workspace]
+members = [
+    "api",
+    "audio",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Neap Contributors"]
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+# Internal crates
+api = { path = "api" }
+audio = { path = "audio" }
+
+# Async & Runtime
+tokio = { version = "1.43", features = ["full"] }
+
+# HTTP & Network (Strict pure rustls, no OpenSSL)
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+url = "2.5"
+
+# Serialization & Encodings
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+base64 = "0.22"
+
+# Error Handling
+thiserror = "2.0"
+anyhow = "1.0"
+
+# Logging / Tracing
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# UI & Desktop utilities
+iced = { version = "0.13", features = ["wgpu", "tokio", "svg", "image", "advanced"] }
+image = { version = "0.24", default-features = false, features = ["jpeg", "png"] }
+dirs = "6.0"
+open = "5.3"
+
+# Audio
+symphonia = { version = "0.5", features = ["flac", "aac", "isomp4", "pcm"] }
+rodio = { version = "0.20", default-features = false, features = ["flac", "symphonia-flac", "symphonia-aac", "symphonia-isomp4"] }
+cpal = "0.15"
+
+[dependencies]
+api = { workspace = true }
+audio = { workspace = true }
+reqwest = { workspace = true }
+iced = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+dirs = { workspace = true }
+open = { workspace = true }
+image = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+mimalloc = { version = "0.1", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+ttf-parser = "0.21"
+fontdb = "0.18"
+
+# Optimize dependencies and root package in dev profile to keep GUI, decoders, and graphics running smoothly
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

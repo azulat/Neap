@@ -1,0 +1,2045 @@
+//! Neap Application Coordinator (The Elm Architecture MVU).
+
+use iced::futures::SinkExt;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, Mutex};
+
+use api::{DeviceAuthPollStatus, TidalClient, Track};
+use audio::{AudioEvent, AudioPlayer, PlaybackStatus};
+use iced::widget::{column, container, row};
+use iced::{Element, Length, Subscription, Task};
+
+use crate::message::Message;
+use crate::platform;
+use crate::state::{
+    AlbumSortColumn, AuthState, CatalogState, CollectionTab, NavTab, PlaybackState, SortDirection,
+    ViewRoute,
+};
+use crate::theme;
+use crate::views;
+
+pub struct Neap {
+    pub client: TidalClient,
+    pub player: AudioPlayer,
+    pub audio_event_rx: Arc<Mutex<mpsc::Receiver<AudioEvent>>>,
+
+    pub auth: AuthState,
+    pub catalog: CatalogState,
+    pub playback: PlaybackState,
+}
+
+impl Neap {
+    pub fn new() -> (Self, Task<Message>) {
+        let client = TidalClient::with_default_config();
+        let (player, event_rx) =
+            AudioPlayer::spawn().expect("Failed to initialize audio subsystem");
+
+        let app = Self {
+            client,
+            player,
+            audio_event_rx: Arc::new(Mutex::new(event_rx)),
+            auth: AuthState::CheckingSavedSession,
+            catalog: CatalogState::new(),
+            playback: PlaybackState::new(),
+        };
+
+        let init_task = iced::window::get_latest()
+            .and_then(|id| {
+                iced::window::run_with_handle(id, |handle| {
+                    #[cfg(target_os = "windows")]
+                    if let iced::window::raw_window_handle::RawWindowHandle::Win32(h) =
+                        handle.as_raw()
+                    {
+                        platform::install_window_subclass(h.hwnd.get());
+                    }
+                })
+            })
+            .discard();
+
+        (
+            app,
+            Task::batch(vec![Task::done(Message::CheckSavedSession), init_task]),
+        )
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            // --- Authentication & Session ---
+            Message::CheckSavedSession => {
+                let client = self.client.clone();
+                Task::perform(
+                    async move {
+                        match client.load_default_session().await {
+                            Ok(session) => {
+                                if session.is_expired() {
+                                    match client.refresh_session().await {
+                                        Ok(_) => {
+                                            let _ = client.save_default_session().await;
+                                            Ok(client.session().await)
+                                        }
+                                        Err(e) => Err(e.to_string()),
+                                    }
+                                } else {
+                                    Ok(Some(session))
+                                }
+                            }
+                            Err(_) => Ok(None),
+                        }
+                    },
+                    Message::SessionLoaded,
+                )
+            }
+            Message::SessionLoaded(result) => {
+                match result {
+                    Ok(Some(session)) => {
+                        let user_id = session.user.as_ref().map(|u| u.user_id).unwrap_or(0);
+                        let email = session.user.and_then(|u| u.email);
+                        self.auth = AuthState::Authenticated { user_id, email };
+                        return Task::batch(vec![
+                            Task::done(Message::LoadFavorites),
+                            Task::done(Message::LoadAlbums),
+                            Task::done(Message::LoadArtists),
+                            Task::done(Message::BuildSearchIndex),
+                        ]);
+                    }
+                    Ok(None) => {
+                        self.auth = AuthState::LoggedOut { error: None };
+                    }
+                    Err(err) => {
+                        self.auth = AuthState::LoggedOut { error: Some(err) };
+                    }
+                }
+                Task::none()
+            }
+            Message::StartDeviceAuth => {
+                let client = self.client.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .request_device_code()
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::DeviceAuthReceived,
+                )
+            }
+            Message::DeviceAuthReceived(result) => {
+                match result {
+                    Ok(auth_data) => {
+                        self.auth = AuthState::Authorizing {
+                            auth_data,
+                            is_polling: true,
+                            status_msg: Some("Waiting for authorization...".into()),
+                            error: None,
+                        };
+                    }
+                    Err(err) => {
+                        self.auth = AuthState::LoggedOut { error: Some(err) };
+                    }
+                }
+                Task::none()
+            }
+            Message::PollTick => {
+                if let AuthState::Authorizing {
+                    ref auth_data,
+                    is_polling,
+                    ..
+                } = self.auth
+                {
+                    if is_polling {
+                        let client = self.client.clone();
+                        let device_code = auth_data.device_code.clone();
+                        return Task::perform(
+                            async move {
+                                client
+                                    .poll_device_token(&device_code)
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            },
+                            Message::PollResult,
+                        );
+                    }
+                }
+                Task::none()
+            }
+            Message::PollResult(result) => {
+                match result {
+                    Ok(DeviceAuthPollStatus::Success(token_response)) => {
+                        let user_id = token_response.user.as_ref().map(|u| u.user_id).unwrap_or(0);
+                        let email = token_response.user.and_then(|u| u.email);
+                        let client = self.client.clone();
+                        self.auth = AuthState::Authenticated { user_id, email };
+
+                        return Task::perform(
+                            async move {
+                                let _ = client.save_default_session().await;
+                            },
+                            |_| Message::CheckSavedSession,
+                        );
+                    }
+                    Ok(DeviceAuthPollStatus::Pending) => {}
+                    Ok(DeviceAuthPollStatus::SlowDown) => {}
+                    Ok(DeviceAuthPollStatus::Expired) => {
+                        if let AuthState::Authorizing {
+                            ref mut is_polling,
+                            ref mut error,
+                            ref mut status_msg,
+                            ..
+                        } = self.auth
+                        {
+                            *is_polling = false;
+                            *status_msg = None;
+                            *error = Some("Device code expired. Please request a new code.".into());
+                        }
+                    }
+                    Ok(DeviceAuthPollStatus::Denied) => {
+                        if let AuthState::Authorizing {
+                            ref mut is_polling,
+                            ref mut error,
+                            ref mut status_msg,
+                            ..
+                        } = self.auth
+                        {
+                            *is_polling = false;
+                            *status_msg = None;
+                            *error = Some("Authorization denied by user.".into());
+                        }
+                    }
+                    Err(err) => {
+                        if let AuthState::Authorizing { ref mut error, .. } = self.auth {
+                            *error = Some(err);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::OpenBrowser(url) => {
+                let _ = open::that_detached(url);
+                Task::none()
+            }
+            Message::CopyCode(code) => iced::clipboard::write(code),
+            Message::Logout => {
+                let client = self.client.clone();
+                let player = self.player.clone();
+                self.auth = AuthState::LoggedOut { error: None };
+                self.catalog = CatalogState::new();
+                self.playback = PlaybackState::new();
+
+                Task::perform(
+                    async move {
+                        let _ = player.stop().await;
+                        client.clear_session().await;
+                        if let Ok(path) = api::auth::session::AuthSession::default_file_path() {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    },
+                    |_| Message::CheckSavedSession,
+                )
+            }
+
+            // --- Navigation ---
+            Message::SelectTab(tab) => {
+                self.catalog.close_album_sort_menu();
+                let route = match tab {
+                    NavTab::Collection => ViewRoute::Collection(self.catalog.collection_tab),
+                    NavTab::SaveForLater => {
+                        ViewRoute::SaveForLater(self.catalog.save_for_later_tab)
+                    }
+                    NavTab::Search => ViewRoute::Search,
+                };
+                self.catalog.history.navigate_to(route);
+                self.catalog.set_tab(tab);
+                self.catalog.close_album_detail();
+                self.catalog.close_artist_detail();
+
+                if tab == NavTab::Collection {
+                    if self.catalog.collection_tab == CollectionTab::Albums {
+                        if self.catalog.albums_sort
+                            != (AlbumSortColumn::DateAdded, SortDirection::Descending)
+                        {
+                            self.catalog.albums_sort =
+                                (AlbumSortColumn::DateAdded, SortDirection::Descending);
+                            return Task::done(Message::LoadAlbums);
+                        } else if self.catalog.favorite_albums.is_empty()
+                            && !self.catalog.is_loading_albums
+                        {
+                            return Task::done(Message::LoadAlbums);
+                        } else {
+                            return self.sync_and_fetch_album_covers();
+                        }
+                    } else if self.catalog.collection_tab == CollectionTab::Artists {
+                        if self.catalog.favorite_artists.is_empty()
+                            && !self.catalog.is_loading_artists
+                        {
+                            return Task::done(Message::LoadArtists);
+                        } else {
+                            return self.sync_and_fetch_artist_covers();
+                        }
+                    }
+                } else if tab == NavTab::SaveForLater {
+                    if self.catalog.save_for_later_tab == CollectionTab::Albums {
+                        return self.sync_and_fetch_album_covers();
+                    } else if self.catalog.save_for_later_tab == CollectionTab::Artists {
+                        return self.sync_and_fetch_artist_covers();
+                    }
+                }
+                Task::none()
+            }
+            Message::SelectCollectionTab(tab) => {
+                self.catalog.close_album_sort_menu();
+                if !tab.is_enabled() {
+                    return Task::none();
+                }
+                self.catalog.collection_tab = tab;
+                self.catalog.set_tab(NavTab::Collection);
+                self.catalog.close_album_detail();
+                self.catalog.close_artist_detail();
+                self.catalog.history.navigate_to(ViewRoute::Collection(tab));
+
+                if tab == CollectionTab::Albums {
+                    if self.catalog.albums_sort
+                        != (AlbumSortColumn::DateAdded, SortDirection::Descending)
+                    {
+                        self.catalog.albums_sort =
+                            (AlbumSortColumn::DateAdded, SortDirection::Descending);
+                        return Task::done(Message::LoadAlbums);
+                    } else if self.catalog.favorite_albums.is_empty()
+                        && !self.catalog.is_loading_albums
+                    {
+                        return Task::done(Message::LoadAlbums);
+                    } else {
+                        return self.sync_and_fetch_album_covers();
+                    }
+                } else if tab == CollectionTab::Artists {
+                    if self.catalog.favorite_artists.is_empty() && !self.catalog.is_loading_artists
+                    {
+                        return Task::done(Message::LoadArtists);
+                    } else {
+                        return self.sync_and_fetch_artist_covers();
+                    }
+                }
+                Task::none()
+            }
+            Message::SelectSaveForLaterTab(tab) => {
+                self.catalog.close_album_sort_menu();
+                if !tab.is_enabled() {
+                    return Task::none();
+                }
+                self.catalog.save_for_later_tab = tab;
+                self.catalog.set_tab(NavTab::SaveForLater);
+                self.catalog.close_album_detail();
+                self.catalog.close_artist_detail();
+                self.catalog
+                    .history
+                    .navigate_to(ViewRoute::SaveForLater(tab));
+
+                if tab == CollectionTab::Albums {
+                    return self.sync_and_fetch_album_covers();
+                } else if tab == CollectionTab::Artists {
+                    return self.sync_and_fetch_artist_covers();
+                }
+                Task::none()
+            }
+            Message::NavigateBack => {
+                if let Some(target) = self.catalog.history.go_back().cloned() {
+                    return self.apply_route(target);
+                }
+                Task::none()
+            }
+            Message::NavigateForward => {
+                if let Some(target) = self.catalog.history.go_forward().cloned() {
+                    return self.apply_route(target);
+                }
+                Task::none()
+            }
+
+            // --- Search Index ---
+            Message::BuildSearchIndex => {
+                if self.catalog.is_indexing || self.catalog.is_indexed {
+                    return Task::none();
+                }
+                self.catalog.is_indexing = true;
+                let client = self.client.clone();
+
+                Task::perform(
+                    async move {
+                        let (tracks_res, albums_res, artists_res) = tokio::join!(
+                            client.get_all_compact_tracks(),
+                            client.get_all_compact_albums(),
+                            client.get_all_compact_artists(),
+                        );
+                        let tracks = tracks_res.map_err(|e| e.to_string())?;
+                        let albums = albums_res.map_err(|e| e.to_string())?;
+                        let artists = artists_res.map_err(|e| e.to_string())?;
+                        Ok((tracks, albums, artists))
+                    },
+                    Message::SearchIndexBuilt,
+                )
+            }
+            Message::SearchIndexBuilt(result) => {
+                match result {
+                    Ok((tracks, albums, artists)) => {
+                        self.catalog.set_search_index(tracks, albums, artists);
+                    }
+                    Err(err) => {
+                        self.catalog.is_indexing = false;
+                        tracing::warn!("Failed to build compact search index: {err}");
+                    }
+                }
+                Task::none()
+            }
+
+            // --- Catalog & Tracks ---
+            Message::LoadFavorites => {
+                self.catalog.is_loading_favorites = true;
+                self.catalog.clear_error();
+                let client = self.client.clone();
+                let (order, dir) = match self.catalog.tracks_sort {
+                    Some((col, dir)) => {
+                        (Some(col.api_order_param()), Some(dir.api_direction_param()))
+                    }
+                    None => (Some("DATE"), Some("DESC")),
+                };
+
+                Task::perform(
+                    async move {
+                        client
+                            .get_favorite_tracks_page(50, 0, order, dir)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::FavoritesLoaded,
+                )
+            }
+            Message::AllTracksLoaded(_result) => Task::none(),
+            Message::FavoritesLoaded(result) => {
+                match result {
+                    Ok(page) => {
+                        self.catalog.set_favorites_page(page);
+                        return iced::widget::scrollable::snap_to(
+                            iced::widget::scrollable::Id::new(
+                                views::favorites::TRACKS_SCROLLABLE_ID,
+                            ),
+                            iced::widget::scrollable::RelativeOffset::START,
+                        );
+                    }
+                    Err(err) => {
+                        self.catalog.is_loading_favorites = false;
+                        self.catalog
+                            .set_error(format!("Failed to load favorite tracks: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::LoadMoreFavorites => {
+                if self.catalog.is_loading_more_tracks || !self.catalog.has_more_tracks() {
+                    return Task::none();
+                }
+                self.catalog.is_loading_more_tracks = true;
+                let client = self.client.clone();
+                let offset = self.catalog.tracks_next_offset;
+                let (order, dir) = match self.catalog.tracks_sort {
+                    Some((col, dir)) => {
+                        (Some(col.api_order_param()), Some(dir.api_direction_param()))
+                    }
+                    None => (Some("DATE"), Some("DESC")),
+                };
+
+                Task::perform(
+                    async move {
+                        client
+                            .get_favorite_tracks_page(50, offset, order, dir)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::MoreFavoritesLoaded,
+                )
+            }
+            Message::MoreFavoritesLoaded(result) => {
+                self.catalog.is_loading_more_tracks = false;
+                match result {
+                    Ok(page) => {
+                        self.catalog.append_favorites(page);
+                    }
+                    Err(err) => {
+                        self.catalog
+                            .set_error(format!("Failed to load more tracks: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::TrackSearchInputChanged(query) => {
+                self.catalog.set_track_search_query(query);
+                iced::widget::scrollable::snap_to(
+                    iced::widget::scrollable::Id::new(views::favorites::TRACKS_SCROLLABLE_ID),
+                    iced::widget::scrollable::RelativeOffset::START,
+                )
+            }
+            Message::ClearTrackSearch => {
+                self.catalog.clear_track_search();
+                iced::widget::scrollable::snap_to(
+                    iced::widget::scrollable::Id::new(views::favorites::TRACKS_SCROLLABLE_ID),
+                    iced::widget::scrollable::RelativeOffset::START,
+                )
+            }
+            Message::TracksScrolled(viewport) => {
+                let offset_y = viewport.absolute_offset().y;
+                let viewport_h = viewport.bounds().height;
+                let content_h = viewport.content_bounds().height;
+
+                self.catalog.tracks_scroll_y = offset_y;
+                self.catalog.tracks_viewport_height = viewport_h;
+
+                if content_h > viewport_h
+                    && offset_y + viewport_h + 300.0 >= content_h
+                    && self.catalog.has_more_tracks()
+                    && !self.catalog.is_loading_more_tracks
+                    && !self.catalog.is_loading_favorites
+                {
+                    Task::done(Message::LoadMoreFavorites)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::SortTracks(col) => {
+                self.catalog.sort_favorite_tracks(col);
+                Task::done(Message::LoadFavorites)
+            }
+            Message::ToggleFavoriteTrack(track_id) => {
+                let is_liked = self.catalog.toggle_track_favorite(track_id);
+                let client = self.client.clone();
+
+                Task::perform(
+                    async move {
+                        let res = if is_liked {
+                            client.add_favorite_track(track_id).await
+                        } else {
+                            client.remove_favorite_track(track_id).await
+                        };
+                        res.map_err(|e| e.to_string())
+                    },
+                    move |result| Message::FavoriteTrackToggled {
+                        track_id,
+                        is_liked,
+                        result,
+                    },
+                )
+            }
+            Message::FavoriteTrackToggled {
+                track_id,
+                is_liked,
+                result,
+            } => {
+                if let Err(err) = result {
+                    self.catalog.set_track_favorite(track_id, !is_liked);
+                    self.catalog
+                        .set_error(format!("Failed to update favorite track: {err}"));
+                }
+                Task::none()
+            }
+
+            // --- Save for Later ---
+            Message::ToggleSaveTrackForLater(track) => {
+                self.catalog.toggle_save_track_for_later(track);
+                self.catalog.save_saved_items_to_disk();
+                Task::none()
+            }
+            Message::ToggleSaveAlbumForLater(album) => {
+                self.catalog.toggle_save_album_for_later(album);
+                self.catalog.save_saved_items_to_disk();
+                Task::none()
+            }
+            Message::ToggleSaveArtistForLater(artist) => {
+                self.catalog.toggle_save_artist_for_later(artist);
+                self.catalog.save_saved_items_to_disk();
+                Task::none()
+            }
+            Message::SavedTrackSearchInputChanged(query) => {
+                self.catalog.saved_track_search_query = query;
+                Task::none()
+            }
+            Message::ClearSavedTrackSearch => {
+                self.catalog.saved_track_search_query.clear();
+                Task::none()
+            }
+            Message::SavedAlbumSearchInputChanged(query) => {
+                self.catalog.saved_album_search_query = query;
+                Task::none()
+            }
+            Message::ClearSavedAlbumSearch => {
+                self.catalog.saved_album_search_query.clear();
+                Task::none()
+            }
+            Message::SavedArtistSearchInputChanged(query) => {
+                self.catalog.saved_artist_search_query = query;
+                Task::none()
+            }
+            Message::ClearSavedArtistSearch => {
+                self.catalog.saved_artist_search_query.clear();
+                Task::none()
+            }
+            Message::SavedTracksScrolled(viewport) => {
+                self.catalog.saved_tracks_scroll_y = viewport.absolute_offset().y;
+                self.catalog.saved_tracks_viewport_height = viewport.bounds().height;
+                Task::none()
+            }
+            Message::SavedAlbumsScrolled(viewport) => {
+                self.catalog.saved_albums_scroll_y = viewport.absolute_offset().y;
+                self.catalog.saved_albums_viewport_height = viewport.bounds().height;
+                self.sync_and_fetch_album_covers()
+            }
+            Message::SavedArtistsScrolled(viewport) => {
+                self.catalog.saved_artists_scroll_y = viewport.absolute_offset().y;
+                self.catalog.saved_artists_viewport_height = viewport.bounds().height;
+                self.sync_and_fetch_artist_covers()
+            }
+
+            // --- Favorite IDs Synchronization ---
+            Message::SyncFavoriteTrackIds => {
+                if self.catalog.is_syncing_favorite_track_ids {
+                    return Task::none();
+                }
+                self.catalog.is_syncing_favorite_track_ids = true;
+                let client = self.client.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .get_all_favorite_track_ids()
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::FavoriteTrackIdsLoaded,
+                )
+            }
+            Message::FavoriteTrackIdsLoaded(result) => {
+                self.catalog.is_syncing_favorite_track_ids = false;
+                match result {
+                    Ok(ids) => {
+                        self.catalog.set_favorite_track_ids(ids);
+                    }
+                    Err(err) => {
+                        tracing::warn!("Failed to sync favorite track IDs: {err}");
+                    }
+                }
+                Task::none()
+            }
+            Message::SyncFavoriteAlbumIds => {
+                if self.catalog.is_syncing_favorite_album_ids {
+                    return Task::none();
+                }
+                self.catalog.is_syncing_favorite_album_ids = true;
+                let client = self.client.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .get_all_favorite_album_ids()
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::FavoriteAlbumIdsLoaded,
+                )
+            }
+            Message::FavoriteAlbumIdsLoaded(result) => {
+                self.catalog.is_syncing_favorite_album_ids = false;
+                match result {
+                    Ok(ids) => {
+                        self.catalog.set_favorite_album_ids(ids);
+                    }
+                    Err(err) => {
+                        tracing::warn!("Failed to sync favorite album IDs: {err}");
+                    }
+                }
+                Task::none()
+            }
+
+            // --- Albums ---
+            Message::LoadAlbums => {
+                self.catalog.is_loading_albums = true;
+                self.catalog.clear_error();
+                let client = self.client.clone();
+                let (col, dir) = self.catalog.albums_sort;
+                let order = Some(col.api_order_param());
+                let order_direction = Some(dir.api_direction_param());
+
+                Task::perform(
+                    async move {
+                        client
+                            .get_favorite_albums_page(50, 0, order, order_direction)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::AlbumsLoaded,
+                )
+            }
+            Message::AllAlbumsLoaded(_result) => Task::none(),
+            Message::AlbumsLoaded(result) => {
+                match result {
+                    Ok(page) => {
+                        self.catalog.set_albums_page(page);
+                        if self.catalog.current_tab == NavTab::Collection
+                            && self.catalog.collection_tab == CollectionTab::Albums
+                            && self.catalog.selected_album.is_none()
+                        {
+                            return self.sync_and_fetch_album_covers();
+                        }
+                    }
+                    Err(err) => {
+                        self.catalog.is_loading_albums = false;
+                        self.catalog
+                            .set_error(format!("Failed to load favorite albums: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::LoadMoreAlbums => {
+                if self.catalog.is_loading_more_albums || !self.catalog.has_more_albums() {
+                    return Task::none();
+                }
+                self.catalog.is_loading_more_albums = true;
+                let client = self.client.clone();
+                let offset = self.catalog.albums_next_offset;
+                let (col, dir) = self.catalog.albums_sort;
+                let order = Some(col.api_order_param());
+                let dir = Some(dir.api_direction_param());
+
+                Task::perform(
+                    async move {
+                        client
+                            .get_favorite_albums_page(50, offset, order, dir)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::MoreAlbumsLoaded,
+                )
+            }
+            Message::MoreAlbumsLoaded(result) => {
+                self.catalog.is_loading_more_albums = false;
+                match result {
+                    Ok(page) => {
+                        self.catalog.append_albums(page);
+                        if self.catalog.current_tab == NavTab::Collection
+                            && self.catalog.collection_tab == CollectionTab::Albums
+                            && self.catalog.selected_album.is_none()
+                        {
+                            return self.sync_and_fetch_album_covers();
+                        }
+                    }
+                    Err(err) => {
+                        self.catalog
+                            .set_error(format!("Failed to load more albums: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::AlbumSearchInputChanged(query) => {
+                self.catalog.set_album_search_query(query);
+                let snap_task = iced::widget::scrollable::snap_to(
+                    iced::widget::scrollable::Id::new(views::albums::ALBUMS_SCROLLABLE_ID),
+                    iced::widget::scrollable::RelativeOffset::START,
+                );
+                let cover_task = self.sync_and_fetch_album_covers();
+                Task::batch(vec![snap_task, cover_task])
+            }
+            Message::ClearAlbumSearch => {
+                self.catalog.clear_album_search();
+                let snap_task = iced::widget::scrollable::snap_to(
+                    iced::widget::scrollable::Id::new(views::albums::ALBUMS_SCROLLABLE_ID),
+                    iced::widget::scrollable::RelativeOffset::START,
+                );
+                let cover_task = self.sync_and_fetch_album_covers();
+                Task::batch(vec![snap_task, cover_task])
+            }
+            Message::ToggleAlbumSortMenu => {
+                self.catalog.toggle_album_sort_menu();
+                Task::none()
+            }
+            Message::CloseAlbumSortMenu => {
+                self.catalog.close_album_sort_menu();
+                Task::none()
+            }
+            Message::SelectAlbumSort(col) => {
+                self.catalog.select_album_sort(col);
+                let snap_task = iced::widget::scrollable::snap_to(
+                    iced::widget::scrollable::Id::new(views::albums::ALBUMS_SCROLLABLE_ID),
+                    iced::widget::scrollable::RelativeOffset::START,
+                );
+                Task::batch(vec![snap_task, Task::done(Message::LoadAlbums)])
+            }
+            Message::AlbumsScrolled(viewport) => {
+                let offset_y = viewport.absolute_offset().y;
+                let viewport_h = viewport.bounds().height;
+                let content_h = viewport.content_bounds().height;
+
+                self.catalog.albums_scroll_y = offset_y;
+                self.catalog.albums_viewport_height = viewport_h;
+
+                let mut tasks = Vec::new();
+                let cover_task = self.sync_and_fetch_album_covers();
+                tasks.push(cover_task);
+
+                if content_h > viewport_h
+                    && offset_y + viewport_h + 400.0 >= content_h
+                    && self.catalog.has_more_albums()
+                    && !self.catalog.is_loading_more_albums
+                    && !self.catalog.is_loading_albums
+                {
+                    tasks.push(Task::done(Message::LoadMoreAlbums));
+                }
+
+                Task::batch(tasks)
+            }
+            Message::AlbumCoverLoaded { album_id, decoded } => {
+                self.catalog.in_flight_covers.remove(&album_id);
+                if let Some((w, h, pixels)) = decoded {
+                    self.catalog.album_covers.insert(
+                        album_id,
+                        iced::widget::image::Handle::from_rgba(w, h, pixels),
+                    );
+                }
+                Task::none()
+            }
+            Message::SelectAlbum(album) => {
+                self.catalog.close_album_sort_menu();
+                self.catalog.close_artist_detail();
+                self.catalog.set_tab(NavTab::Collection);
+                self.catalog.collection_tab = CollectionTab::Albums;
+                self.catalog
+                    .history
+                    .navigate_to(ViewRoute::AlbumDetail(Box::new(album.clone())));
+                let album_id = album.id;
+                let cover_url = album.cover_url(320);
+                self.catalog.select_album(album);
+
+                let client = self.client.clone();
+                let client_meta = self.client.clone();
+                let mut tasks = vec![
+                    Task::perform(
+                        async move {
+                            client
+                                .get_album_tracks(album_id)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        move |result| Message::AlbumTracksLoaded { album_id, result },
+                    ),
+                    Task::perform(
+                        async move {
+                            client_meta
+                                .get_album(album_id)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        move |result| Message::AlbumLoaded { album_id, result },
+                    ),
+                ];
+
+                if !self.catalog.favorite_track_ids_loaded
+                    && !self.catalog.is_syncing_favorite_track_ids
+                {
+                    tasks.push(Task::done(Message::SyncFavoriteTrackIds));
+                }
+
+                // Ensure album cover is loaded into catalog cache if not already present
+                if !self.catalog.album_covers.contains_key(&album_id)
+                    && !self.catalog.in_flight_covers.contains(&album_id)
+                {
+                    if let Some(url) = cover_url {
+                        self.catalog.in_flight_covers.insert(album_id);
+                        let http = self.client.http().clone();
+                        tasks.push(Task::perform(
+                            async move {
+                                match http.get(&url).send().await {
+                                    Ok(res) => {
+                                        if let Ok(bytes) = res.bytes().await {
+                                            tokio::task::spawn_blocking(move || {
+                                                image::load_from_memory(&bytes).ok().map(|img| {
+                                                    let rgba = img.to_rgba8();
+                                                    let (w, h) = rgba.dimensions();
+                                                    (w, h, rgba.into_raw())
+                                                })
+                                            })
+                                            .await
+                                            .ok()
+                                            .flatten()
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Err(_) => None,
+                                }
+                            },
+                            move |decoded| Message::AlbumCoverLoaded { album_id, decoded },
+                        ));
+                    }
+                }
+
+                Task::batch(tasks)
+            }
+            Message::CloseAlbumDetail => {
+                if self.catalog.history.can_go_back() {
+                    Task::done(Message::NavigateBack)
+                } else {
+                    self.catalog.close_album_detail();
+                    Task::none()
+                }
+            }
+            Message::AlbumLoaded { album_id, result } => {
+                if let Some(ref mut selected) = self.catalog.selected_album {
+                    if selected.id == album_id {
+                        if let Ok(full_album) = result {
+                            if selected.cover.is_none() {
+                                selected.cover = full_album.cover.clone();
+                            }
+                            if selected.artist.is_none() {
+                                selected.artist = full_album.artist.clone();
+                            }
+                            if selected.artists.is_empty() {
+                                selected.artists = full_album.artists.clone();
+                            }
+                            if selected.release_date.is_none() {
+                                selected.release_date = full_album.release_date.clone();
+                            }
+                            if selected.album_type.is_none() {
+                                selected.album_type = full_album.album_type.clone();
+                            }
+
+                            // If cover was missing in initial stub, fetch it now with full album's cover url
+                            if !self.catalog.album_covers.contains_key(&album_id)
+                                && !self.catalog.in_flight_covers.contains(&album_id)
+                            {
+                                if let Some(url) = full_album.cover_url(320) {
+                                    self.catalog.in_flight_covers.insert(album_id);
+                                    let http = self.client.http().clone();
+                                    return Task::perform(
+                                        async move {
+                                            match http.get(&url).send().await {
+                                                Ok(res) => {
+                                                    if let Ok(bytes) = res.bytes().await {
+                                                        tokio::task::spawn_blocking(move || {
+                                                            image::load_from_memory(&bytes)
+                                                                .ok()
+                                                                .map(|img| {
+                                                                    let rgba = img.to_rgba8();
+                                                                    let (w, h) = rgba.dimensions();
+                                                                    (w, h, rgba.into_raw())
+                                                                })
+                                                        })
+                                                        .await
+                                                        .ok()
+                                                        .flatten()
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                                Err(_) => None,
+                                            }
+                                        },
+                                        move |decoded| Message::AlbumCoverLoaded {
+                                            album_id,
+                                            decoded,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::AlbumTracksLoaded { album_id, result } => {
+                if let Some(ref selected) = self.catalog.selected_album {
+                    if selected.id == album_id {
+                        match result {
+                            Ok(tracks) => {
+                                self.catalog.set_album_tracks(tracks);
+                            }
+                            Err(err) => {
+                                self.catalog
+                                    .set_error(format!("Failed to load album tracks: {err}"));
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::PlayAlbum(album) => {
+                if !self.catalog.album_tracks.is_empty() {
+                    let tracks = self.catalog.album_tracks.clone();
+                    if let Some(first) = self.playback.queue.play_sequential(tracks, 0) {
+                        return Task::done(Message::PlayTrack(first.clone()));
+                    }
+                } else {
+                    let album_id = album.id;
+                    let client = self.client.clone();
+                    return Task::perform(
+                        async move {
+                            client
+                                .get_album_tracks(album_id)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        move |res| Message::AlbumTracksLoadedForPlay {
+                            album_id,
+                            result: res,
+                        },
+                    );
+                }
+                Task::none()
+            }
+            Message::AlbumTracksLoadedForPlay {
+                album_id: _,
+                result,
+            } => {
+                match result {
+                    Ok(tracks) => {
+                        self.catalog.set_album_tracks(tracks.clone());
+                        if let Some(first) = self.playback.queue.play_sequential(tracks, 0) {
+                            return Task::done(Message::PlayTrack(first.clone()));
+                        }
+                    }
+                    Err(err) => {
+                        self.catalog
+                            .set_error(format!("Failed to load album tracks: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::ShuffleAlbum(album) => {
+                if !self.catalog.album_tracks.is_empty() {
+                    let tracks = self.catalog.album_tracks.clone();
+                    if let Some(first) = self.playback.queue.play_shuffled(tracks) {
+                        return Task::done(Message::PlayTrack(first.clone()));
+                    }
+                } else {
+                    let album_id = album.id;
+                    let client = self.client.clone();
+                    return Task::perform(
+                        async move {
+                            client
+                                .get_album_tracks(album_id)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        move |res| Message::AlbumTracksLoadedForShuffle {
+                            album_id,
+                            result: res,
+                        },
+                    );
+                }
+                Task::none()
+            }
+            Message::AlbumTracksLoadedForShuffle {
+                album_id: _,
+                result,
+            } => {
+                match result {
+                    Ok(tracks) => {
+                        self.catalog.set_album_tracks(tracks.clone());
+                        if let Some(first) = self.playback.queue.play_shuffled(tracks) {
+                            return Task::done(Message::PlayTrack(first.clone()));
+                        }
+                    }
+                    Err(err) => {
+                        self.catalog
+                            .set_error(format!("Failed to load album tracks for shuffle: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::SortAlbumTracks(col) => {
+                self.catalog.sort_album_tracks(col);
+                Task::none()
+            }
+            Message::ToggleFavoriteAlbum(album_id) => {
+                let is_liked = self.catalog.toggle_album_favorite(album_id);
+                let client = self.client.clone();
+
+                Task::perform(
+                    async move {
+                        let res = if is_liked {
+                            client.add_favorite_album(album_id).await
+                        } else {
+                            client.remove_favorite_album(album_id).await
+                        };
+                        res.map_err(|e| e.to_string())
+                    },
+                    move |result| Message::FavoriteAlbumToggled {
+                        album_id,
+                        is_liked,
+                        result,
+                    },
+                )
+            }
+            Message::FavoriteAlbumToggled {
+                album_id,
+                is_liked,
+                result,
+            } => {
+                if let Err(err) = result {
+                    self.catalog.set_album_favorite(album_id, !is_liked);
+                    self.catalog
+                        .set_error(format!("Failed to update favorite album: {err}"));
+                }
+                Task::none()
+            }
+
+            // --- Artists ---
+            Message::LoadArtists => {
+                self.catalog.is_loading_artists = true;
+                self.catalog.clear_error();
+                let client = self.client.clone();
+
+                Task::perform(
+                    async move {
+                        client
+                            .get_favorite_artists_page(50, 0, None, None)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::ArtistsLoaded,
+                )
+            }
+            Message::AllArtistsLoaded(_result) => Task::none(),
+            Message::ArtistsLoaded(result) => {
+                match result {
+                    Ok(page) => {
+                        self.catalog.set_artists_page(page);
+                        if self.catalog.current_tab == NavTab::Collection
+                            && self.catalog.collection_tab == CollectionTab::Artists
+                            && self.catalog.selected_artist.is_none()
+                        {
+                            return self.sync_and_fetch_artist_covers();
+                        }
+                    }
+                    Err(err) => {
+                        self.catalog.is_loading_artists = false;
+                        self.catalog
+                            .set_error(format!("Failed to load favorite artists: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::LoadMoreArtists => {
+                if self.catalog.is_loading_more_artists || !self.catalog.has_more_artists() {
+                    return Task::none();
+                }
+                self.catalog.is_loading_more_artists = true;
+                let client = self.client.clone();
+                let offset = self.catalog.artists_next_offset;
+
+                Task::perform(
+                    async move {
+                        client
+                            .get_favorite_artists_page(50, offset, None, None)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::MoreArtistsLoaded,
+                )
+            }
+            Message::MoreArtistsLoaded(result) => {
+                self.catalog.is_loading_more_artists = false;
+                match result {
+                    Ok(page) => {
+                        self.catalog.append_artists(page);
+                        if self.catalog.current_tab == NavTab::Collection
+                            && self.catalog.collection_tab == CollectionTab::Artists
+                            && self.catalog.selected_artist.is_none()
+                        {
+                            return self.sync_and_fetch_artist_covers();
+                        }
+                    }
+                    Err(err) => {
+                        self.catalog
+                            .set_error(format!("Failed to load more artists: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::ArtistSearchInputChanged(query) => {
+                self.catalog.set_artist_search_query(query);
+                let snap_task = iced::widget::scrollable::snap_to(
+                    iced::widget::scrollable::Id::new(views::artists::ARTISTS_SCROLLABLE_ID),
+                    iced::widget::scrollable::RelativeOffset::START,
+                );
+                let cover_task = self.sync_and_fetch_artist_covers();
+                Task::batch(vec![snap_task, cover_task])
+            }
+            Message::ClearArtistSearch => {
+                self.catalog.clear_artist_search();
+                let snap_task = iced::widget::scrollable::snap_to(
+                    iced::widget::scrollable::Id::new(views::artists::ARTISTS_SCROLLABLE_ID),
+                    iced::widget::scrollable::RelativeOffset::START,
+                );
+                let cover_task = self.sync_and_fetch_artist_covers();
+                Task::batch(vec![snap_task, cover_task])
+            }
+            Message::ArtistsScrolled(viewport) => {
+                let offset_y = viewport.absolute_offset().y;
+                let viewport_h = viewport.bounds().height;
+                let content_h = viewport.content_bounds().height;
+
+                self.catalog.artists_scroll_y = offset_y;
+                self.catalog.artists_viewport_height = viewport_h;
+
+                let mut tasks = Vec::new();
+                let cover_task = self.sync_and_fetch_artist_covers();
+                tasks.push(cover_task);
+
+                if content_h > viewport_h
+                    && offset_y + viewport_h + 400.0 >= content_h
+                    && self.catalog.has_more_artists()
+                    && !self.catalog.is_loading_more_artists
+                    && !self.catalog.is_loading_artists
+                {
+                    tasks.push(Task::done(Message::LoadMoreArtists));
+                }
+
+                Task::batch(tasks)
+            }
+            Message::ArtistCoverLoaded { artist_id, decoded } => {
+                self.catalog.in_flight_artist_covers.remove(&artist_id);
+                if let Some((w, h, pixels)) = decoded {
+                    self.catalog.artist_covers.insert(
+                        artist_id,
+                        iced::widget::image::Handle::from_rgba(w, h, pixels),
+                    );
+                }
+                Task::none()
+            }
+            Message::SelectArtist(artist) => {
+                self.catalog.close_album_detail();
+                self.catalog.set_tab(NavTab::Collection);
+                self.catalog.collection_tab = CollectionTab::Artists;
+                self.catalog
+                    .history
+                    .navigate_to(ViewRoute::ArtistDetail(Box::new(artist.clone())));
+                let artist_id = artist.id;
+                self.catalog.select_artist(artist.clone());
+                let client = self.client.clone();
+
+                let mut tasks = Vec::new();
+                if !self.catalog.artist_covers.contains_key(&artist_id) {
+                    if let Some(pic_url) = artist.picture_url(320) {
+                        let http = self.client.http().clone();
+                        tasks.push(Task::perform(
+                            async move {
+                                match http.get(&pic_url).send().await {
+                                    Ok(res) => {
+                                        if let Ok(bytes) = res.bytes().await {
+                                            tokio::task::spawn_blocking(move || {
+                                                image::load_from_memory(&bytes).ok().map(|img| {
+                                                    let rgba = img.to_rgba8();
+                                                    let (w, h) = rgba.dimensions();
+                                                    let mut raw = rgba.into_raw();
+                                                    apply_circular_mask(&mut raw, w, h);
+                                                    (w, h, raw)
+                                                })
+                                            })
+                                            .await
+                                            .ok()
+                                            .flatten()
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Err(_) => None,
+                                }
+                            },
+                            move |decoded| Message::ArtistCoverLoaded { artist_id, decoded },
+                        ));
+                    }
+                }
+
+                tasks.push(Task::perform(
+                    async move {
+                        let bio_fut = client.get_artist_bio(artist_id);
+                        let tracks_fut = client.get_artist_top_tracks(artist_id, 20);
+                        let albums_fut = client.get_artist_albums(artist_id, 100);
+                        let (bio_res, tracks_res, albums_res) =
+                            tokio::join!(bio_fut, tracks_fut, albums_fut);
+                        (
+                            bio_res.map_err(|e| e.to_string()),
+                            tracks_res.map_err(|e| e.to_string()),
+                            albums_res.map_err(|e| e.to_string()),
+                        )
+                    },
+                    move |(bio, top_tracks, albums)| Message::ArtistProfileLoaded {
+                        artist_id,
+                        bio,
+                        top_tracks,
+                        albums,
+                    },
+                ));
+
+                Task::batch(tasks)
+            }
+            Message::CloseArtistDetail => {
+                if self.catalog.history.can_go_back() {
+                    Task::done(Message::NavigateBack)
+                } else {
+                    self.catalog.close_artist_detail();
+                    Task::none()
+                }
+            }
+            Message::ToggleArtistTopTracksExpanded => {
+                self.catalog.toggle_artist_top_tracks_expanded();
+                Task::none()
+            }
+            Message::SelectDiscographyFilter(filter) => {
+                if self.catalog.artist_discography_count(filter) > 0 {
+                    self.catalog.artist_discography_filter = filter;
+                }
+                Task::none()
+            }
+            Message::ArtistProfileLoaded {
+                artist_id,
+                bio,
+                top_tracks,
+                albums,
+            } => {
+                if let Some(ref selected) = self.catalog.selected_artist {
+                    if selected.id == artist_id {
+                        let bio_text = bio.unwrap_or(None);
+                        let tracks_vec = top_tracks.unwrap_or_default();
+                        let albums_vec = albums.unwrap_or_default();
+                        self.catalog
+                            .set_artist_profile(bio_text, tracks_vec, albums_vec);
+                        return self.sync_and_fetch_artist_album_covers();
+                    }
+                }
+                Task::none()
+            }
+
+            Message::WindowResized(width, height) => {
+                self.catalog.window_width = width;
+                self.catalog.albums_viewport_height = height;
+                self.catalog.artists_viewport_height = height;
+                self.catalog.tracks_viewport_height = (height - 200.0).max(300.0);
+                if self.catalog.current_tab == NavTab::Collection {
+                    if self.catalog.collection_tab == CollectionTab::Albums
+                        && self.catalog.selected_album.is_none()
+                    {
+                        return self.sync_and_fetch_album_covers();
+                    } else if self.catalog.collection_tab == CollectionTab::Artists
+                        && self.catalog.selected_artist.is_none()
+                    {
+                        return self.sync_and_fetch_artist_covers();
+                    }
+                }
+                Task::none()
+            }
+
+            // --- Playback Controls ---
+            Message::PlayTrack(track) => {
+                let track_in_artist_top = if self.catalog.selected_artist.is_some() {
+                    self.catalog
+                        .artist_top_tracks
+                        .iter()
+                        .position(|t| t.id == track.id)
+                } else {
+                    None
+                };
+                let track_in_album = self
+                    .catalog
+                    .album_tracks
+                    .iter()
+                    .position(|t| t.id == track.id);
+                let track_in_favorites = self
+                    .catalog
+                    .favorite_tracks
+                    .iter()
+                    .position(|t| t.id == track.id);
+                let search_results = if !self.catalog.track_search_query.trim().is_empty() {
+                    self.catalog
+                        .search_compact_tracks(&self.catalog.track_search_query)
+                } else {
+                    Vec::new()
+                };
+                let track_in_search = search_results.iter().position(|t| t.id == track.id);
+
+                if let Some(pos) = track_in_artist_top {
+                    if self.playback.queue.tracks() != self.catalog.artist_top_tracks.as_slice() {
+                        self.playback
+                            .queue
+                            .set_tracks(self.catalog.artist_top_tracks.clone(), Some(pos));
+                    } else {
+                        self.playback.queue.play_index(pos);
+                    }
+                } else if let Some(pos) = track_in_album {
+                    if self.playback.queue.tracks() != self.catalog.album_tracks.as_slice() {
+                        self.playback
+                            .queue
+                            .set_tracks(self.catalog.album_tracks.clone(), Some(pos));
+                    } else {
+                        self.playback.queue.play_index(pos);
+                    }
+                } else if let Some(pos) = track_in_search {
+                    let queue_tracks: Vec<Track> =
+                        search_results.iter().map(|t| t.to_track()).collect();
+                    self.playback.queue.set_tracks(queue_tracks, Some(pos));
+                } else if let Some(pos) = track_in_favorites {
+                    if self.playback.queue.tracks() != self.catalog.favorite_tracks.as_slice() {
+                        self.playback
+                            .queue
+                            .set_tracks(self.catalog.favorite_tracks.clone(), Some(pos));
+                    } else {
+                        self.playback.queue.play_index(pos);
+                    }
+                } else {
+                    self.playback.queue.set_tracks(vec![track.clone()], Some(0));
+                }
+
+                self.playback.cover_handle = None;
+                self.playback.status = PlaybackStatus::Buffering;
+                self.playback.current_position = Duration::ZERO;
+                self.catalog.clear_error();
+
+                let client = self.client.clone();
+                let http = client.http().clone();
+                let track_id = track.id;
+                let cover_url_opt = track.cover_url(160);
+
+                let available_tiers = track.available_quality_tiers();
+                let effective_tier = if available_tiers.contains(&self.playback.quality_tier) {
+                    self.playback.quality_tier
+                } else {
+                    track.max_quality_tier()
+                };
+                let effective_quality = effective_tier.to_api_quality();
+
+                let stream_task = Task::perform(
+                    async move {
+                        client
+                            .get_stream_url(track_id, effective_quality)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |result| Message::StreamUrlResolved {
+                        track: track.clone(),
+                        result,
+                    },
+                );
+
+                let cover_task = if let Some(cover_url) = cover_url_opt {
+                    Task::perform(
+                        async move {
+                            match http.get(&cover_url).send().await {
+                                Ok(res) => {
+                                    if let Ok(bytes) = res.bytes().await {
+                                        tokio::task::spawn_blocking(move || {
+                                            image::load_from_memory(&bytes).ok().map(|img| {
+                                                let rgba = img.to_rgba8();
+                                                let (w, h) = rgba.dimensions();
+                                                (w, h, rgba.into_raw())
+                                            })
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                    } else {
+                                        None
+                                    }
+                                }
+                                Err(_) => None,
+                            }
+                        },
+                        move |decoded| Message::CoverImageLoaded { track_id, decoded },
+                    )
+                } else {
+                    Task::none()
+                };
+
+                Task::batch(vec![stream_task, cover_task])
+            }
+            Message::CoverImageLoaded { track_id, decoded } => {
+                if let Some(current) = self.playback.current_track() {
+                    if current.id == track_id {
+                        if let Some((w, h, pixels)) = decoded {
+                            self.playback.cover_handle =
+                                Some(iced::widget::image::Handle::from_rgba(w, h, pixels));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::StreamUrlResolved { track, result } => {
+                if let Some(current) = self.playback.current_track() {
+                    if current.id != track.id {
+                        return Task::none();
+                    }
+                }
+
+                match result {
+                    Ok(url) => {
+                        let player = self.player.clone();
+                        self.playback.current_position = Duration::ZERO;
+                        let buffer_quality = match self.playback.quality_tier {
+                            api::TidalQualityTier::Low => audio::AudioBufferQuality::Low,
+                            api::TidalQualityTier::High => audio::AudioBufferQuality::Lossless,
+                            api::TidalQualityTier::Max => audio::AudioBufferQuality::HiRes,
+                        };
+                        let duration_secs = Some(track.duration);
+                        tokio::spawn(async move {
+                            let _ = player
+                                .play_stream(url, None, buffer_quality, duration_secs)
+                                .await;
+                        });
+                        Task::none()
+                    }
+                    Err(err) => {
+                        self.playback.status = PlaybackStatus::Stopped;
+                        self.catalog
+                            .set_error(format!("Playback stream error: {err}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::ToggleQuality => {
+                let next_tier = self.playback.cycle_quality_tier();
+
+                if let Some(track) = self.playback.current_track() {
+                    let track_id = track.id;
+                    let client = self.client.clone();
+                    let player = self.player.clone();
+                    let current_pos = self.playback.current_position;
+                    let api_quality = next_tier.to_api_quality();
+                    let buffer_quality = match next_tier {
+                        api::TidalQualityTier::Low => audio::AudioBufferQuality::Low,
+                        api::TidalQualityTier::High => audio::AudioBufferQuality::Lossless,
+                        api::TidalQualityTier::Max => audio::AudioBufferQuality::HiRes,
+                    };
+                    let duration_secs = Some(track.duration);
+                    self.playback.status = PlaybackStatus::Buffering;
+
+                    return Task::perform(
+                        async move {
+                            let url = client
+                                .get_stream_url(track_id, api_quality)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            player
+                                .play_stream(url, Some(current_pos), buffer_quality, duration_secs)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            Ok(())
+                        },
+                        Message::StreamSwapped,
+                    );
+                }
+                Task::none()
+            }
+            Message::StreamSwapped(result) => {
+                if let Err(err) = result {
+                    self.catalog
+                        .set_error(format!("Failed to switch audio quality: {err}"));
+                }
+                Task::none()
+            }
+            Message::TogglePlayPause => {
+                let player = self.player.clone();
+                match self.playback.status {
+                    PlaybackStatus::Playing => Task::perform(
+                        async move {
+                            let _ = player.pause().await;
+                        },
+                        |_| {
+                            Message::AudioEventReceived(AudioEvent::StateChanged(
+                                PlaybackStatus::Paused,
+                            ))
+                        },
+                    ),
+                    PlaybackStatus::Paused => Task::perform(
+                        async move {
+                            let _ = player.resume().await;
+                        },
+                        |_| {
+                            Message::AudioEventReceived(AudioEvent::StateChanged(
+                                PlaybackStatus::Playing,
+                            ))
+                        },
+                    ),
+                    PlaybackStatus::Stopped => {
+                        if let Some(track) = self.playback.current_track() {
+                            Task::done(Message::PlayTrack(track.clone()))
+                        } else if let Some(first) = self.catalog.favorite_tracks.first() {
+                            Task::done(Message::PlayTrack(first.clone()))
+                        } else {
+                            Task::none()
+                        }
+                    }
+                    _ => Task::none(),
+                }
+            }
+            Message::Seek(pos) => {
+                self.playback.current_position = pos;
+                if self.playback.status != PlaybackStatus::Stopped {
+                    self.playback.status = PlaybackStatus::Buffering;
+                }
+                let player = self.player.clone();
+                tokio::spawn(async move {
+                    let _ = player.seek(pos).await;
+                });
+                Task::none()
+            }
+            Message::SeekPreview(pos) => {
+                self.playback.current_position = pos;
+                self.playback.is_seeking = true;
+                Task::none()
+            }
+            Message::SeekRelease => {
+                self.playback.is_seeking = false;
+                if self.playback.status != PlaybackStatus::Stopped {
+                    self.playback.status = PlaybackStatus::Buffering;
+                }
+                let pos = self.playback.current_position;
+                let player = self.player.clone();
+                tokio::spawn(async move {
+                    let _ = player.seek(pos).await;
+                });
+                Task::none()
+            }
+            Message::SetVolume(vol) => {
+                self.playback.set_volume(vol);
+                let player = self.player.clone();
+                let clamped = self.playback.volume;
+                tokio::spawn(async move {
+                    let _ = player.set_volume(clamped).await;
+                });
+                Task::none()
+            }
+            Message::ToggleShuffle => {
+                self.playback.queue.toggle_shuffle();
+                Task::none()
+            }
+            Message::ToggleRepeat => {
+                self.playback.queue.cycle_repeat();
+                Task::none()
+            }
+            Message::NextTrack => {
+                if let Some(next_track) = self.playback.queue.advance_next(false) {
+                    return Task::done(Message::PlayTrack(next_track.clone()));
+                }
+                Task::none()
+            }
+            Message::PreviousTrack => {
+                if let Some(prev_track) = self.playback.queue.advance_previous() {
+                    return Task::done(Message::PlayTrack(prev_track.clone()));
+                }
+                Task::none()
+            }
+
+            // --- Audio Thread Events ---
+            Message::AudioEventReceived(event) => match event {
+                AudioEvent::Position(pos) => {
+                    if !self.playback.is_seeking
+                        && self.playback.status != PlaybackStatus::Buffering
+                    {
+                        self.playback.update_position(pos);
+                    }
+                    Task::none()
+                }
+                AudioEvent::StateChanged(status) => {
+                    self.playback.status = status;
+                    Task::none()
+                }
+                AudioEvent::TrackEnded => {
+                    self.playback.status = PlaybackStatus::Stopped;
+                    self.playback.current_position = Duration::ZERO;
+                    if let Some(next_track) = self.playback.queue.advance_next(true) {
+                        return Task::done(Message::PlayTrack(next_track.clone()));
+                    }
+                    Task::none()
+                }
+                AudioEvent::Error(err) => {
+                    self.catalog.set_error(err);
+                    self.playback.status = PlaybackStatus::Stopped;
+                    Task::none()
+                }
+            },
+        }
+    }
+
+    fn apply_route(&mut self, route: ViewRoute) -> Task<Message> {
+        self.catalog.close_album_sort_menu();
+        match route {
+            ViewRoute::Collection(tab) => {
+                self.catalog.set_tab(NavTab::Collection);
+                self.catalog.collection_tab = tab;
+                self.catalog.close_album_detail();
+                self.catalog.close_artist_detail();
+                if tab == CollectionTab::Albums {
+                    if self.catalog.albums_sort
+                        != (AlbumSortColumn::DateAdded, SortDirection::Descending)
+                    {
+                        self.catalog.albums_sort =
+                            (AlbumSortColumn::DateAdded, SortDirection::Descending);
+                        Task::done(Message::LoadAlbums)
+                    } else if self.catalog.favorite_albums.is_empty()
+                        && !self.catalog.is_loading_albums
+                    {
+                        Task::done(Message::LoadAlbums)
+                    } else {
+                        self.sync_and_fetch_album_covers()
+                    }
+                } else if tab == CollectionTab::Artists {
+                    if self.catalog.favorite_artists.is_empty() && !self.catalog.is_loading_artists
+                    {
+                        Task::done(Message::LoadArtists)
+                    } else {
+                        self.sync_and_fetch_artist_covers()
+                    }
+                } else {
+                    Task::none()
+                }
+            }
+            ViewRoute::SaveForLater(tab) => {
+                self.catalog.set_tab(NavTab::SaveForLater);
+                self.catalog.save_for_later_tab = tab;
+                self.catalog.close_album_detail();
+                self.catalog.close_artist_detail();
+                if tab == CollectionTab::Albums {
+                    self.sync_and_fetch_album_covers()
+                } else if tab == CollectionTab::Artists {
+                    self.sync_and_fetch_artist_covers()
+                } else {
+                    Task::none()
+                }
+            }
+            ViewRoute::AlbumDetail(album) => {
+                let album = *album;
+                self.catalog.set_tab(NavTab::Collection);
+                self.catalog.collection_tab = CollectionTab::Albums;
+                self.catalog.close_artist_detail();
+                let album_id = album.id;
+                self.catalog.select_album(album);
+                let client = self.client.clone();
+                let mut tasks = vec![Task::perform(
+                    async move {
+                        client
+                            .get_album_tracks(album_id)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |result| Message::AlbumTracksLoaded { album_id, result },
+                )];
+
+                if !self.catalog.favorite_track_ids_loaded
+                    && !self.catalog.is_syncing_favorite_track_ids
+                {
+                    tasks.push(Task::done(Message::SyncFavoriteTrackIds));
+                }
+
+                Task::batch(tasks)
+            }
+            ViewRoute::ArtistDetail(artist) => {
+                let artist = *artist;
+                self.catalog.set_tab(NavTab::Collection);
+                self.catalog.collection_tab = CollectionTab::Artists;
+                self.catalog.close_album_detail();
+                let artist_id = artist.id;
+                self.catalog.select_artist(artist.clone());
+                let client = self.client.clone();
+
+                let mut tasks = Vec::new();
+                if !self.catalog.artist_covers.contains_key(&artist_id) {
+                    if let Some(pic_url) = artist.picture_url(320) {
+                        let http = self.client.http().clone();
+                        tasks.push(Task::perform(
+                            async move {
+                                match http.get(&pic_url).send().await {
+                                    Ok(res) => {
+                                        if let Ok(bytes) = res.bytes().await {
+                                            tokio::task::spawn_blocking(move || {
+                                                image::load_from_memory(&bytes).ok().map(|img| {
+                                                    let rgba = img.to_rgba8();
+                                                    let (w, h) = rgba.dimensions();
+                                                    let mut raw = rgba.into_raw();
+                                                    apply_circular_mask(&mut raw, w, h);
+                                                    (w, h, raw)
+                                                })
+                                            })
+                                            .await
+                                            .ok()
+                                            .flatten()
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Err(_) => None,
+                                }
+                            },
+                            move |decoded| Message::ArtistCoverLoaded { artist_id, decoded },
+                        ));
+                    }
+                }
+
+                tasks.push(Task::perform(
+                    async move {
+                        let bio_fut = client.get_artist_bio(artist_id);
+                        let tracks_fut = client.get_artist_top_tracks(artist_id, 20);
+                        let albums_fut = client.get_artist_albums(artist_id, 100);
+                        let (bio_res, tracks_res, albums_res) =
+                            tokio::join!(bio_fut, tracks_fut, albums_fut);
+                        (
+                            bio_res.map_err(|e| e.to_string()),
+                            tracks_res.map_err(|e| e.to_string()),
+                            albums_res.map_err(|e| e.to_string()),
+                        )
+                    },
+                    move |(bio, top_tracks, albums)| Message::ArtistProfileLoaded {
+                        artist_id,
+                        bio,
+                        top_tracks,
+                        albums,
+                    },
+                ));
+
+                Task::batch(tasks)
+            }
+            ViewRoute::Search => {
+                self.catalog.set_tab(NavTab::Search);
+                self.catalog.close_album_detail();
+                self.catalog.close_artist_detail();
+                Task::none()
+            }
+        }
+    }
+
+    fn sync_and_fetch_album_covers(&mut self) -> Task<Message> {
+        let missing = self.catalog.sync_visible_album_covers();
+        if missing.is_empty() {
+            return Task::none();
+        }
+
+        let http = self.client.http().clone();
+        let mut tasks = Vec::with_capacity(missing.len());
+
+        for (album_id, cover_url) in missing {
+            let http_clone = http.clone();
+            tasks.push(Task::perform(
+                async move {
+                    match http_clone.get(&cover_url).send().await {
+                        Ok(res) => {
+                            if let Ok(bytes) = res.bytes().await {
+                                tokio::task::spawn_blocking(move || {
+                                    image::load_from_memory(&bytes).ok().map(|img| {
+                                        let rgba = img.to_rgba8();
+                                        let (w, h) = rgba.dimensions();
+                                        (w, h, rgba.into_raw())
+                                    })
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            } else {
+                                None
+                            }
+                        }
+                        Err(_) => None,
+                    }
+                },
+                move |decoded| Message::AlbumCoverLoaded { album_id, decoded },
+            ));
+        }
+
+        Task::batch(tasks)
+    }
+
+    fn sync_and_fetch_artist_covers(&mut self) -> Task<Message> {
+        let missing = self.catalog.sync_visible_artist_covers();
+        if missing.is_empty() {
+            return Task::none();
+        }
+
+        let http = self.client.http().clone();
+        let mut tasks = Vec::with_capacity(missing.len());
+
+        for (artist_id, picture_url) in missing {
+            let http_clone = http.clone();
+            tasks.push(Task::perform(
+                async move {
+                    match http_clone.get(&picture_url).send().await {
+                        Ok(res) => {
+                            if let Ok(bytes) = res.bytes().await {
+                                tokio::task::spawn_blocking(move || {
+                                    image::load_from_memory(&bytes).ok().map(|img| {
+                                        let rgba = img.to_rgba8();
+                                        let (w, h) = rgba.dimensions();
+                                        let mut raw = rgba.into_raw();
+                                        apply_circular_mask(&mut raw, w, h);
+                                        (w, h, raw)
+                                    })
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            } else {
+                                None
+                            }
+                        }
+                        Err(_) => None,
+                    }
+                },
+                move |decoded| Message::ArtistCoverLoaded { artist_id, decoded },
+            ));
+        }
+
+        Task::batch(tasks)
+    }
+
+    fn sync_and_fetch_artist_album_covers(&mut self) -> Task<Message> {
+        if self.catalog.artist_albums.is_empty() {
+            return Task::none();
+        }
+        let http = self.client.http().clone();
+        let mut tasks = Vec::new();
+        for album in &self.catalog.artist_albums {
+            if !self.catalog.album_covers.contains_key(&album.id)
+                && !self.catalog.in_flight_covers.contains(&album.id)
+            {
+                if let Some(url) = album.cover_url(320) {
+                    self.catalog.in_flight_covers.insert(album.id);
+                    let http_clone = http.clone();
+                    let album_id = album.id;
+                    tasks.push(Task::perform(
+                        async move {
+                            match http_clone.get(&url).send().await {
+                                Ok(res) => {
+                                    if let Ok(bytes) = res.bytes().await {
+                                        tokio::task::spawn_blocking(move || {
+                                            image::load_from_memory(&bytes).ok().map(|img| {
+                                                let rgba = img.to_rgba8();
+                                                let (w, h) = rgba.dimensions();
+                                                (w, h, rgba.into_raw())
+                                            })
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                    } else {
+                                        None
+                                    }
+                                }
+                                Err(_) => None,
+                            }
+                        },
+                        move |decoded| Message::AlbumCoverLoaded { album_id, decoded },
+                    ));
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let auth_sub = match &self.auth {
+            AuthState::Authorizing {
+                auth_data,
+                is_polling,
+                ..
+            } if *is_polling => {
+                let interval = Duration::from_secs(auth_data.interval.max(3));
+                iced::time::every(interval).map(|_| Message::PollTick)
+            }
+            _ => Subscription::none(),
+        };
+
+        let event_rx = self.audio_event_rx.clone();
+        let audio_sub = Subscription::run_with_id(
+            "audio-events",
+            iced::stream::channel(64, |mut output| async move {
+                let mut guard = event_rx.lock().await;
+                while let Some(event) = guard.recv().await {
+                    let _ = output.send(Message::AudioEventReceived(event)).await;
+                }
+            }),
+        );
+
+        let window_sub = iced::event::listen_with(|event, _status, _id| {
+            if let iced::Event::Window(iced::window::Event::Resized(size)) = event {
+                Some(Message::WindowResized(size.width, size.height))
+            } else {
+                None
+            }
+        });
+
+        Subscription::batch(vec![auth_sub, audio_sub, window_sub])
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let content: Element<'_, Message> = match &self.auth {
+            AuthState::CheckingSavedSession => views::view_checking_session(),
+            AuthState::LoggedOut { error } => views::view_logged_out(error.as_deref()),
+            AuthState::Authorizing { .. } => views::view_authorizing(&self.auth),
+            AuthState::Authenticated { .. } => {
+                let current_track_id = self.playback.current_track().map(|t| t.id);
+                let content_area: Element<'_, Message> =
+                    if let Some(ref album) = self.catalog.selected_album {
+                        views::view_album_detail(&self.catalog, album, current_track_id)
+                    } else if let Some(ref artist) = self.catalog.selected_artist {
+                        views::view_artist_detail(&self.catalog, artist, current_track_id)
+                    } else {
+                        match self.catalog.current_tab {
+                            NavTab::Collection => {
+                                views::view_collection(&self.catalog, current_track_id)
+                            }
+                            NavTab::SaveForLater => {
+                                views::view_save_for_later(&self.catalog, current_track_id)
+                            }
+                            NavTab::Search => views::view_search(),
+                        }
+                    };
+
+                let viewport = column![views::view_top_bar(&self.catalog.history), content_area,]
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+
+                let main_area = row![
+                    views::view_sidebar(&self.auth, self.catalog.current_tab),
+                    viewport,
+                ]
+                .height(Length::Fill);
+
+                column![main_area, views::view_playback_bar(&self.playback)]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            }
+        };
+
+        container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::app_background)
+            .into()
+    }
+}
+
+/// Helper to apply an anti-aliased circular alpha mask directly to raw RGBA pixels.
+fn apply_circular_mask(rgba: &mut [u8], width: u32, height: u32) {
+    let radius = (width.min(height) as f32) / 2.0;
+    let center_x = (width as f32) / 2.0;
+    let center_y = (height as f32) / 2.0;
+    let r_sq = radius * radius;
+    let inner_r = (radius - 1.0).max(0.0);
+    let inner_r_sq = inner_r * inner_r;
+
+    for y in 0..height {
+        let dy = (y as f32 + 0.5) - center_y;
+        let dy_sq = dy * dy;
+        for x in 0..width {
+            let dx = (x as f32 + 0.5) - center_x;
+            let dist_sq = dx * dx + dy_sq;
+            let idx = ((y * width + x) * 4 + 3) as usize;
+            if dist_sq >= r_sq {
+                rgba[idx] = 0;
+            } else if dist_sq > inner_r_sq {
+                let dist = dist_sq.sqrt();
+                let alpha_factor = (radius - dist).clamp(0.0, 1.0);
+                rgba[idx] = ((rgba[idx] as f32) * alpha_factor) as u8;
+            }
+        }
+    }
+}

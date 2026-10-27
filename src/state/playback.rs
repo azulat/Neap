@@ -1,0 +1,167 @@
+//! Playback state management.
+
+use api::{TidalQualityTier, Track};
+use audio::PlaybackStatus;
+use iced::widget::image;
+use std::time::Duration;
+
+use super::queue::PlaybackQueue;
+
+#[derive(Debug)]
+pub struct PlaybackState {
+    pub status: PlaybackStatus,
+    pub current_position: Duration,
+    pub volume: f32,
+    pub quality_tier: TidalQualityTier,
+    pub cover_handle: Option<image::Handle>,
+    pub queue: PlaybackQueue,
+    pub is_seeking: bool,
+    last_position_update: Option<std::time::Instant>,
+}
+
+impl Default for PlaybackState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlaybackState {
+    pub fn new() -> Self {
+        Self {
+            status: PlaybackStatus::Stopped,
+            current_position: Duration::ZERO,
+            volume: 1.0,
+            quality_tier: TidalQualityTier::High,
+            cover_handle: None,
+            queue: PlaybackQueue::new(),
+            is_seeking: false,
+            last_position_update: None,
+        }
+    }
+
+    pub fn current_track(&self) -> Option<&Track> {
+        self.queue.current_track()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.status == PlaybackStatus::Playing
+    }
+
+    pub fn is_buffering(&self) -> bool {
+        self.status == PlaybackStatus::Buffering
+    }
+
+    pub fn set_volume(&mut self, vol: f32) {
+        let stepped = (vol * 50.0).round() / 50.0;
+        self.volume = stepped.clamp(0.0, 1.0);
+    }
+
+    /// Return the volume rounded as an integer percentage (0..=100) in steps of 2%.
+    pub fn volume_percent(&self) -> u32 {
+        (self.volume * 100.0).round() as u32
+    }
+
+    /// Update playback position with 1 Hz throttling to prevent excessive UI redraw cycles.
+    /// Returns `true` if the UI should redraw.
+    pub fn update_position(&mut self, pos: Duration) -> bool {
+        let old_secs = self.current_position.as_secs();
+        self.current_position = pos;
+
+        let now = std::time::Instant::now();
+        let should_redraw = old_secs != pos.as_secs()
+            || self
+                .last_position_update
+                .map(|t| now.duration_since(t) >= Duration::from_millis(500))
+                .unwrap_or(true);
+
+        if should_redraw {
+            self.last_position_update = Some(now);
+        }
+
+        should_redraw
+    }
+
+    /// Cycle to next available quality tier for current track.
+    pub fn cycle_quality_tier(&mut self) -> TidalQualityTier {
+        let available = self
+            .current_track()
+            .map(|t| t.available_quality_tiers())
+            .unwrap_or_else(|| {
+                vec![
+                    TidalQualityTier::Low,
+                    TidalQualityTier::High,
+                    TidalQualityTier::Max,
+                ]
+            });
+
+        let current_idx = available
+            .iter()
+            .position(|&q| q == self.quality_tier)
+            .unwrap_or(0);
+
+        let next_tier = available[(current_idx + 1) % available.len()];
+        self.quality_tier = next_tier;
+        next_tier
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_volume_sensitivity_2_percent_stepping() {
+        let mut playback = PlaybackState::new();
+
+        // Default volume is 1.0 (100%)
+        assert_eq!(playback.volume, 1.0);
+        assert_eq!(playback.volume_percent(), 100);
+
+        // Step by 2% increments
+        playback.set_volume(0.98);
+        assert!((playback.volume - 0.98).abs() < 1e-5);
+        assert_eq!(playback.volume_percent(), 98);
+
+        playback.set_volume(0.96);
+        assert!((playback.volume - 0.96).abs() < 1e-5);
+        assert_eq!(playback.volume_percent(), 96);
+
+        playback.set_volume(0.50);
+        assert!((playback.volume - 0.50).abs() < 1e-5);
+        assert_eq!(playback.volume_percent(), 50);
+
+        // Fractional float rounding to nearest 2% (multiples of 0.02)
+        playback.set_volume(0.508);
+        assert!((playback.volume - 0.50).abs() < 1e-5);
+        assert_eq!(playback.volume_percent(), 50);
+
+        playback.set_volume(0.518);
+        assert!((playback.volume - 0.52).abs() < 1e-5);
+        assert_eq!(playback.volume_percent(), 52);
+
+        // Boundary clamping
+        playback.set_volume(1.05);
+        assert_eq!(playback.volume, 1.0);
+        assert_eq!(playback.volume_percent(), 100);
+
+        playback.set_volume(-0.05);
+        assert_eq!(playback.volume, 0.0);
+        assert_eq!(playback.volume_percent(), 0);
+    }
+
+    #[test]
+    fn test_playback_position_update() {
+        let mut playback = PlaybackState::new();
+        assert_eq!(playback.current_position, Duration::ZERO);
+
+        // Update position to 45 seconds
+        let redraw = playback.update_position(Duration::from_secs(45));
+        assert!(redraw);
+        assert_eq!(playback.current_position, Duration::from_secs(45));
+
+        // Setting seeking flag
+        playback.is_seeking = true;
+        playback.current_position = Duration::from_secs(90);
+        assert_eq!(playback.current_position, Duration::from_secs(90));
+    }
+}

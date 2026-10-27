@@ -1,0 +1,16 @@
+[package]
+name = "audio"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+tokio = { workspace = true, features = ["sync", "time"] }
+symphonia = { workspace = true }
+rodio = { workspace = true }
+cpal = { workspace = true }
+reqwest = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

@@ -1,0 +1,171 @@
+//! Application UI messages and events.
+
+use api::{
+    Album, Artist, AuthSession, CompactAlbum, CompactArtist, CompactTrack, DeviceAuthPollStatus,
+    DeviceAuthResponse, PaginatedPage, Track,
+};
+use audio::AudioEvent;
+use std::collections::HashSet;
+use std::time::Duration;
+
+use crate::state::{AlbumSortColumn, CollectionTab, DiscographyFilter, NavTab, TrackSortColumn};
+
+pub type SearchIndexPayload = (Vec<CompactTrack>, Vec<CompactAlbum>, Vec<CompactArtist>);
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    // Auth & Session
+    CheckSavedSession,
+    SessionLoaded(Result<Option<AuthSession>, String>),
+    StartDeviceAuth,
+    DeviceAuthReceived(Result<DeviceAuthResponse, String>),
+    PollTick,
+    PollResult(Result<DeviceAuthPollStatus, String>),
+    OpenBrowser(String),
+    CopyCode(String),
+    Logout,
+
+    // Navigation
+    SelectTab(NavTab),
+    SelectCollectionTab(CollectionTab),
+    SelectSaveForLaterTab(CollectionTab),
+    NavigateBack,
+    NavigateForward,
+
+    // Catalog & Tracks
+    LoadFavorites,
+    FavoritesLoaded(Result<PaginatedPage<Track>, String>),
+    AllTracksLoaded(Result<Vec<Track>, String>),
+    LoadMoreFavorites,
+    MoreFavoritesLoaded(Result<PaginatedPage<Track>, String>),
+    TracksScrolled(iced::widget::scrollable::Viewport),
+    TrackSearchInputChanged(String),
+    ClearTrackSearch,
+    PlayTrack(Track),
+    SortTracks(TrackSortColumn),
+    ToggleFavoriteTrack(u64),
+    FavoriteTrackToggled {
+        track_id: u64,
+        is_liked: bool,
+        result: Result<(), String>,
+    },
+
+    // Search Index
+    BuildSearchIndex,
+    SearchIndexBuilt(Result<SearchIndexPayload, String>),
+
+    // Favorite IDs Synchronization
+    SyncFavoriteTrackIds,
+    FavoriteTrackIdsLoaded(Result<HashSet<u64>, String>),
+    SyncFavoriteAlbumIds,
+    FavoriteAlbumIdsLoaded(Result<HashSet<u64>, String>),
+
+    // Albums
+    LoadAlbums,
+    AlbumsLoaded(Result<PaginatedPage<Album>, String>),
+    AllAlbumsLoaded(Result<Vec<Album>, String>),
+    LoadMoreAlbums,
+    MoreAlbumsLoaded(Result<PaginatedPage<Album>, String>),
+    AlbumsScrolled(iced::widget::scrollable::Viewport),
+    AlbumSearchInputChanged(String),
+    ClearAlbumSearch,
+    ToggleAlbumSortMenu,
+    CloseAlbumSortMenu,
+    SelectAlbumSort(AlbumSortColumn),
+    SelectAlbum(Album),
+    CloseAlbumDetail,
+    AlbumLoaded {
+        album_id: u64,
+        result: Result<Album, String>,
+    },
+    AlbumTracksLoaded {
+        album_id: u64,
+        result: Result<Vec<Track>, String>,
+    },
+    AlbumCoverLoaded {
+        album_id: u64,
+        decoded: Option<(u32, u32, Vec<u8>)>,
+    },
+    PlayAlbum(Album),
+    AlbumTracksLoadedForPlay {
+        album_id: u64,
+        result: Result<Vec<Track>, String>,
+    },
+    ShuffleAlbum(Album),
+    AlbumTracksLoadedForShuffle {
+        album_id: u64,
+        result: Result<Vec<Track>, String>,
+    },
+    SortAlbumTracks(TrackSortColumn),
+    ToggleFavoriteAlbum(u64),
+    FavoriteAlbumToggled {
+        album_id: u64,
+        is_liked: bool,
+        result: Result<(), String>,
+    },
+
+    // Artists
+    LoadArtists,
+    ArtistsLoaded(Result<PaginatedPage<Artist>, String>),
+    AllArtistsLoaded(Result<Vec<Artist>, String>),
+    LoadMoreArtists,
+    MoreArtistsLoaded(Result<PaginatedPage<Artist>, String>),
+    ArtistsScrolled(iced::widget::scrollable::Viewport),
+    ArtistSearchInputChanged(String),
+    ClearArtistSearch,
+    SelectArtist(Artist),
+    CloseArtistDetail,
+    ToggleArtistTopTracksExpanded,
+    SelectDiscographyFilter(DiscographyFilter),
+    ArtistProfileLoaded {
+        artist_id: u64,
+        bio: Result<Option<String>, String>,
+        top_tracks: Result<Vec<Track>, String>,
+        albums: Result<Vec<Album>, String>,
+    },
+    ArtistCoverLoaded {
+        artist_id: u64,
+        decoded: Option<(u32, u32, Vec<u8>)>,
+    },
+
+    // Window & Viewport
+    WindowResized(f32, f32),
+
+    // Transport & Playback Controls
+    TogglePlayPause,
+    ToggleShuffle,
+    ToggleRepeat,
+    Seek(Duration),
+    SeekPreview(Duration),
+    SeekRelease,
+    SetVolume(f32),
+    NextTrack,
+    PreviousTrack,
+    ToggleQuality,
+    StreamSwapped(Result<(), String>),
+    StreamUrlResolved {
+        track: Track,
+        result: Result<String, String>,
+    },
+    CoverImageLoaded {
+        track_id: u64,
+        decoded: Option<(u32, u32, Vec<u8>)>,
+    },
+
+    // Audio Engine Events
+    AudioEventReceived(AudioEvent),
+
+    // Save for Later
+    ToggleSaveTrackForLater(Track),
+    ToggleSaveAlbumForLater(Album),
+    ToggleSaveArtistForLater(Artist),
+    SavedTrackSearchInputChanged(String),
+    ClearSavedTrackSearch,
+    SavedAlbumSearchInputChanged(String),
+    ClearSavedAlbumSearch,
+    SavedArtistSearchInputChanged(String),
+    ClearSavedArtistSearch,
+    SavedTracksScrolled(iced::widget::scrollable::Viewport),
+    SavedAlbumsScrolled(iced::widget::scrollable::Viewport),
+    SavedArtistsScrolled(iced::widget::scrollable::Viewport),
+}

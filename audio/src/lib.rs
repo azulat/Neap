@@ -337,10 +337,7 @@ fn spawn_progressive_playback(
             let mut current_response = response;
 
             loop {
-                if writer_download.is_finished()
-                    || writer_download.is_aborted()
-                    || gen_clone.load(Ordering::SeqCst) != my_gen
-                {
+                if writer_download.is_aborted() || gen_clone.load(Ordering::SeqCst) != my_gen {
                     break;
                 }
 
@@ -370,6 +367,17 @@ fn spawn_progressive_playback(
                         }
                     }
                     continue;
+                }
+
+                if writer_download.is_finished() {
+                    tokio::select! {
+                        _ = seek_notify.notified() => {
+                            continue;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                            continue;
+                        }
+                    }
                 }
 
                 // Honor 30-second read-ahead backpressure

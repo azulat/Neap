@@ -1,6 +1,9 @@
 //! Catalog navigation and content state.
 
-use api::{Album, Artist, CompactAlbum, CompactArtist, CompactTrack, PaginatedPage, Track};
+use api::{
+    Album, Artist, CompactAlbum, CompactArtist, CompactTrack, Folder, PaginatedPage, Playlist,
+    PlaylistItem, Track,
+};
 use std::collections::{HashMap, HashSet};
 
 pub const PAGE_SIZE: u32 = 30;
@@ -44,6 +47,25 @@ impl AlbumSortColumn {
         Self::ReleaseDate,
     ];
 
+    pub const OPTIONS: [crate::views::dropdown::SortOption<Self>; 4] = [
+        crate::views::dropdown::SortOption {
+            value: Self::DateAdded,
+            label: "Date added",
+        },
+        crate::views::dropdown::SortOption {
+            value: Self::Title,
+            label: "A-Z",
+        },
+        crate::views::dropdown::SortOption {
+            value: Self::Artist,
+            label: "Artist",
+        },
+        crate::views::dropdown::SortOption {
+            value: Self::ReleaseDate,
+            label: "Release date",
+        },
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::DateAdded => "Date added",
@@ -71,6 +93,54 @@ impl AlbumSortColumn {
 }
 
 impl std::fmt::Display for AlbumSortColumn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.label())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaylistSortColumn {
+    #[default]
+    DateUpdated,
+    DateCreated,
+    Title,
+}
+
+impl PlaylistSortColumn {
+    pub const ALL: [Self; 3] = [Self::DateUpdated, Self::DateCreated, Self::Title];
+
+    pub const OPTIONS: [crate::views::dropdown::SortOption<Self>; 3] = [
+        crate::views::dropdown::SortOption {
+            value: Self::DateUpdated,
+            label: "Updated date",
+        },
+        crate::views::dropdown::SortOption {
+            value: Self::DateCreated,
+            label: "Created date",
+        },
+        crate::views::dropdown::SortOption {
+            value: Self::Title,
+            label: "A-Z",
+        },
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DateUpdated => "Updated date",
+            Self::DateCreated => "Created date",
+            Self::Title => "A-Z",
+        }
+    }
+
+    pub fn default_direction(self) -> SortDirection {
+        match self {
+            Self::DateUpdated | Self::DateCreated => SortDirection::Descending,
+            Self::Title => SortDirection::Ascending,
+        }
+    }
+}
+
+impl std::fmt::Display for PlaylistSortColumn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.label())
     }
@@ -139,7 +209,10 @@ impl CollectionTab {
     }
 
     pub fn is_enabled(self) -> bool {
-        matches!(self, Self::Albums | Self::Tracks | Self::Artists)
+        matches!(
+            self,
+            Self::Albums | Self::Tracks | Self::Artists | Self::Playlists
+        )
     }
 }
 
@@ -187,9 +260,10 @@ impl DiscographyFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewRoute {
     Collection(CollectionTab),
-    SaveForLater(CollectionTab),
     AlbumDetail(Box<Album>),
     ArtistDetail(Box<Artist>),
+    PlaylistDetail(Box<Playlist>),
+    FolderDetail(Box<Folder>),
     Search,
 }
 
@@ -251,16 +325,6 @@ impl NavigationHistory {
             None
         }
     }
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
-pub struct SaveForLaterStore {
-    #[serde(default)]
-    pub tracks: Vec<Track>,
-    #[serde(default)]
-    pub albums: Vec<Album>,
-    #[serde(default)]
-    pub artists: Vec<Artist>,
 }
 
 /// Unified display representation for a track in views, backed either by a full `Track`
@@ -439,7 +503,6 @@ impl<'a> DisplayArtist<'a> {
 pub struct CatalogState {
     pub current_tab: NavTab,
     pub collection_tab: CollectionTab,
-    pub save_for_later_tab: CollectionTab,
     pub favorite_tracks: Vec<Track>,
     pub favorite_track_ids: HashSet<u64>,
     pub total_favorite_tracks: u64,
@@ -490,21 +553,6 @@ pub struct CatalogState {
     pub track_search_query: String,
     pub album_search_query: String,
     pub artist_search_query: String,
-    pub saved_tracks: Vec<Track>,
-    pub saved_track_ids: HashSet<u64>,
-    pub saved_track_search_query: String,
-    pub saved_tracks_scroll_y: f32,
-    pub saved_tracks_viewport_height: f32,
-    pub saved_albums: Vec<Album>,
-    pub saved_album_ids: HashSet<u64>,
-    pub saved_album_search_query: String,
-    pub saved_albums_scroll_y: f32,
-    pub saved_albums_viewport_height: f32,
-    pub saved_artists: Vec<Artist>,
-    pub saved_artist_ids: HashSet<u64>,
-    pub saved_artist_search_query: String,
-    pub saved_artists_scroll_y: f32,
-    pub saved_artists_viewport_height: f32,
     pub albums_fully_loaded: bool,
     pub favorite_track_ids_loaded: bool,
     pub is_syncing_favorite_track_ids: bool,
@@ -515,6 +563,32 @@ pub struct CatalogState {
     pub compact_artists: Vec<CompactArtist>,
     pub is_indexing: bool,
     pub is_indexed: bool,
+    // Playlists & Folders
+    pub collection_playlists: Vec<PlaylistItem>,
+    pub total_collection_playlists: u64,
+    pub is_loading_playlists: bool,
+    pub playlists_sort: (PlaylistSortColumn, SortDirection),
+    pub is_playlist_sort_menu_open: bool,
+    pub is_new_menu_open: bool,
+    pub playlist_covers: HashMap<String, iced::widget::image::Handle>,
+    pub in_flight_playlist_covers: HashSet<String>,
+    pub playlists_scroll_y: f32,
+    pub playlists_viewport_height: f32,
+    pub hovered_playlist_id: Option<String>,
+    pub playlist_search_query: String,
+    pub selected_playlist: Option<Playlist>,
+    pub playlist_tracks: Vec<Track>,
+    pub is_loading_playlist_tracks: bool,
+    pub playlist_tracks_sort: Option<(TrackSortColumn, SortDirection)>,
+    pub playlist_track_search_query: String,
+    pub selected_folder: Option<Folder>,
+    pub folder_items: Vec<PlaylistItem>,
+    pub is_loading_folder_items: bool,
+    pub is_create_playlist_modal_open: bool,
+    pub is_create_folder_modal_open: bool,
+    pub new_playlist_title: String,
+    pub new_playlist_description: String,
+    pub new_folder_name: String,
     pub window_width: f32,
     pub error_message: Option<String>,
     pub history: NavigationHistory,
@@ -525,7 +599,6 @@ impl Default for CatalogState {
         Self {
             current_tab: NavTab::Collection,
             collection_tab: CollectionTab::Tracks,
-            save_for_later_tab: CollectionTab::Tracks,
             favorite_tracks: Vec::new(),
             favorite_track_ids: HashSet::new(),
             total_favorite_tracks: 0,
@@ -549,21 +622,6 @@ impl Default for CatalogState {
             track_search_query: String::new(),
             album_search_query: String::new(),
             artist_search_query: String::new(),
-            saved_tracks: Vec::new(),
-            saved_track_ids: HashSet::new(),
-            saved_track_search_query: String::new(),
-            saved_tracks_scroll_y: 0.0,
-            saved_tracks_viewport_height: 800.0,
-            saved_albums: Vec::new(),
-            saved_album_ids: HashSet::new(),
-            saved_album_search_query: String::new(),
-            saved_albums_scroll_y: 0.0,
-            saved_albums_viewport_height: 800.0,
-            saved_artists: Vec::new(),
-            saved_artist_ids: HashSet::new(),
-            saved_artist_search_query: String::new(),
-            saved_artists_scroll_y: 0.0,
-            saved_artists_viewport_height: 800.0,
             albums_fully_loaded: false,
             favorite_track_ids_loaded: false,
             is_syncing_favorite_track_ids: false,
@@ -574,6 +632,31 @@ impl Default for CatalogState {
             compact_artists: Vec::new(),
             is_indexing: false,
             is_indexed: false,
+            collection_playlists: Vec::new(),
+            total_collection_playlists: 0,
+            is_loading_playlists: false,
+            playlists_sort: (PlaylistSortColumn::DateUpdated, SortDirection::Descending),
+            is_playlist_sort_menu_open: false,
+            is_new_menu_open: false,
+            playlist_covers: HashMap::new(),
+            in_flight_playlist_covers: HashSet::new(),
+            playlists_scroll_y: 0.0,
+            playlists_viewport_height: 800.0,
+            hovered_playlist_id: None,
+            playlist_search_query: String::new(),
+            selected_playlist: None,
+            playlist_tracks: Vec::new(),
+            is_loading_playlist_tracks: false,
+            playlist_tracks_sort: None,
+            playlist_track_search_query: String::new(),
+            selected_folder: None,
+            folder_items: Vec::new(),
+            is_loading_folder_items: false,
+            is_create_playlist_modal_open: false,
+            is_create_folder_modal_open: false,
+            new_playlist_title: String::new(),
+            new_playlist_description: String::new(),
+            new_folder_name: String::new(),
             album_covers: HashMap::new(),
             in_flight_covers: HashSet::new(),
             albums_scroll_y: 0.0,
@@ -610,158 +693,7 @@ impl Default for CatalogState {
 
 impl CatalogState {
     pub fn new() -> Self {
-        let mut state = Self::default();
-        state.load_saved_items_from_disk();
-        state
-    }
-
-    pub fn save_for_later_file_path() -> Option<std::path::PathBuf> {
-        dirs::config_dir().map(|p| p.join("neap").join("save_for_later.json"))
-    }
-
-    pub fn load_saved_items_from_disk(&mut self) {
-        if let Some(path) = Self::save_for_later_file_path() {
-            if path.exists() {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    if let Ok(store) = serde_json::from_slice::<SaveForLaterStore>(&bytes) {
-                        for track in store.tracks {
-                            if !self.saved_track_ids.contains(&track.id) {
-                                self.saved_track_ids.insert(track.id);
-                                self.saved_tracks.push(track);
-                            }
-                        }
-                        for album in store.albums {
-                            if !self.saved_album_ids.contains(&album.id) {
-                                self.saved_album_ids.insert(album.id);
-                                self.saved_albums.push(album);
-                            }
-                        }
-                        for artist in store.artists {
-                            if !self.saved_artist_ids.contains(&artist.id) {
-                                self.saved_artist_ids.insert(artist.id);
-                                self.saved_artists.push(artist);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn save_saved_items_to_disk(&self) {
-        if let Some(path) = Self::save_for_later_file_path() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let store = SaveForLaterStore {
-                tracks: self.saved_tracks.clone(),
-                albums: self.saved_albums.clone(),
-                artists: self.saved_artists.clone(),
-            };
-            if let Ok(json) = serde_json::to_vec_pretty(&store) {
-                let _ = std::fs::write(path, json);
-            }
-        }
-    }
-
-    pub fn is_track_saved_for_later(&self, track_id: u64) -> bool {
-        self.saved_track_ids.contains(&track_id)
-    }
-
-    pub fn toggle_save_track_for_later(&mut self, track: Track) -> bool {
-        let id = track.id;
-        if self.saved_track_ids.contains(&id) {
-            self.saved_track_ids.remove(&id);
-            self.saved_tracks.retain(|t| t.id != id);
-            false
-        } else {
-            self.saved_track_ids.insert(id);
-            self.saved_tracks.push(track);
-            true
-        }
-    }
-
-    pub fn is_album_saved_for_later(&self, album_id: u64) -> bool {
-        self.saved_album_ids.contains(&album_id)
-    }
-
-    pub fn toggle_save_album_for_later(&mut self, album: Album) -> bool {
-        let id = album.id;
-        if self.saved_album_ids.contains(&id) {
-            self.saved_album_ids.remove(&id);
-            self.saved_albums.retain(|a| a.id != id);
-            false
-        } else {
-            self.saved_album_ids.insert(id);
-            self.saved_albums.push(album);
-            true
-        }
-    }
-
-    pub fn is_artist_saved_for_later(&self, artist_id: u64) -> bool {
-        self.saved_artist_ids.contains(&artist_id)
-    }
-
-    pub fn toggle_save_artist_for_later(&mut self, artist: Artist) -> bool {
-        let id = artist.id;
-        if self.saved_artist_ids.contains(&id) {
-            self.saved_artist_ids.remove(&id);
-            self.saved_artists.retain(|a| a.id != id);
-            false
-        } else {
-            self.saved_artist_ids.insert(id);
-            self.saved_artists.push(artist);
-            true
-        }
-    }
-
-    pub fn save_for_later_count(&self, tab: CollectionTab) -> Option<u64> {
-        match tab {
-            CollectionTab::Tracks => Some(self.saved_tracks.len() as u64),
-            CollectionTab::Albums => Some(self.saved_albums.len() as u64),
-            CollectionTab::Artists => Some(self.saved_artists.len() as u64),
-            _ => None,
-        }
-    }
-
-    pub fn filtered_saved_tracks(&self) -> Vec<&Track> {
-        let q = self.saved_track_search_query.trim().to_lowercase();
-        if q.is_empty() {
-            return self.saved_tracks.iter().collect();
-        }
-        self.saved_tracks
-            .iter()
-            .filter(|track| {
-                track.title.to_lowercase().contains(&q)
-                    || track.artist_name().to_lowercase().contains(&q)
-                    || track.album_title().to_lowercase().contains(&q)
-            })
-            .collect()
-    }
-
-    pub fn filtered_saved_albums(&self) -> Vec<&Album> {
-        let q = self.saved_album_search_query.trim().to_lowercase();
-        if q.is_empty() {
-            return self.saved_albums.iter().collect();
-        }
-        self.saved_albums
-            .iter()
-            .filter(|album| {
-                album.title.to_lowercase().contains(&q)
-                    || album.artist_name().to_lowercase().contains(&q)
-            })
-            .collect()
-    }
-
-    pub fn filtered_saved_artists(&self) -> Vec<&Artist> {
-        let q = self.saved_artist_search_query.trim().to_lowercase();
-        if q.is_empty() {
-            return self.saved_artists.iter().collect();
-        }
-        self.saved_artists
-            .iter()
-            .filter(|artist| artist.name.to_lowercase().contains(&q))
-            .collect()
+        Self::default()
     }
 
     pub fn set_tab(&mut self, tab: NavTab) {
@@ -802,6 +734,16 @@ impl CatalogState {
                     || self.artists_reached_end
                 {
                     Some(self.total_favorite_artists.max(compact_total))
+                } else {
+                    None
+                }
+            }
+            CollectionTab::Playlists => {
+                if self.total_collection_playlists > 0 || !self.collection_playlists.is_empty() {
+                    Some(
+                        self.total_collection_playlists
+                            .max(self.collection_playlists.len() as u64),
+                    )
                 } else {
                     None
                 }
@@ -1687,6 +1629,302 @@ impl CatalogState {
         let album_w = available * (4.0 / 9.0);
         (title_w, album_w)
     }
+
+    pub fn select_playlist_sort(&mut self, col: PlaylistSortColumn) {
+        let (current_col, current_dir) = self.playlists_sort;
+        if current_col == col {
+            self.playlists_sort = (col, current_dir.toggle());
+        } else {
+            self.playlists_sort = (col, col.default_direction());
+        }
+    }
+
+    pub fn toggle_playlist_sort_menu(&mut self) {
+        self.is_playlist_sort_menu_open = !self.is_playlist_sort_menu_open;
+    }
+
+    pub fn close_playlist_sort_menu(&mut self) {
+        self.is_playlist_sort_menu_open = false;
+    }
+
+    pub fn toggle_new_menu(&mut self) {
+        self.is_new_menu_open = !self.is_new_menu_open;
+    }
+
+    pub fn close_new_menu(&mut self) {
+        self.is_new_menu_open = false;
+    }
+
+    pub fn display_playlists(&self) -> Vec<&PlaylistItem> {
+        let mut items: Vec<&PlaylistItem> = self.collection_playlists.iter().collect();
+
+        let query = self.playlist_search_query.trim().to_lowercase();
+        if !query.is_empty() {
+            items.retain(|item| {
+                item.title().to_lowercase().contains(&query)
+                    || match item {
+                        PlaylistItem::Playlist(p) => {
+                            p.creator_name().to_lowercase().contains(&query)
+                        }
+                        PlaylistItem::Folder(_) => false,
+                    }
+            });
+        }
+
+        let (col, dir) = self.playlists_sort;
+        items.sort_by(|a, b| {
+            let ordering = match col {
+                PlaylistSortColumn::Title => {
+                    a.title().to_lowercase().cmp(&b.title().to_lowercase())
+                }
+                PlaylistSortColumn::DateUpdated => {
+                    let ts_a = a.updated_timestamp().unwrap_or("");
+                    let ts_b = b.updated_timestamp().unwrap_or("");
+                    ts_a.cmp(ts_b)
+                }
+                PlaylistSortColumn::DateCreated => {
+                    let ts_a = a.created_timestamp().unwrap_or("");
+                    let ts_b = b.created_timestamp().unwrap_or("");
+                    ts_a.cmp(ts_b)
+                }
+            };
+            if dir == SortDirection::Ascending {
+                ordering
+            } else {
+                ordering.reverse()
+            }
+        });
+
+        items
+    }
+
+    pub fn display_folder_playlists(&self) -> Vec<&PlaylistItem> {
+        let mut items: Vec<&PlaylistItem> = self.folder_items.iter().collect();
+
+        let query = self.playlist_search_query.trim().to_lowercase();
+        if !query.is_empty() {
+            items.retain(|item| {
+                item.title().to_lowercase().contains(&query)
+                    || match item {
+                        PlaylistItem::Playlist(p) => {
+                            p.creator_name().to_lowercase().contains(&query)
+                        }
+                        PlaylistItem::Folder(_) => false,
+                    }
+            });
+        }
+
+        let (col, dir) = self.playlists_sort;
+        items.sort_by(|a, b| {
+            let ordering = match col {
+                PlaylistSortColumn::Title => {
+                    a.title().to_lowercase().cmp(&b.title().to_lowercase())
+                }
+                PlaylistSortColumn::DateUpdated => {
+                    let ts_a = a.updated_timestamp().unwrap_or("");
+                    let ts_b = b.updated_timestamp().unwrap_or("");
+                    ts_a.cmp(ts_b)
+                }
+                PlaylistSortColumn::DateCreated => {
+                    let ts_a = a.created_timestamp().unwrap_or("");
+                    let ts_b = b.created_timestamp().unwrap_or("");
+                    ts_a.cmp(ts_b)
+                }
+            };
+            if dir == SortDirection::Ascending {
+                ordering
+            } else {
+                ordering.reverse()
+            }
+        });
+
+        items
+    }
+
+    pub fn display_playlist_tracks(&self) -> Vec<&Track> {
+        let mut tracks: Vec<&Track> = self.playlist_tracks.iter().collect();
+
+        let query = self.playlist_track_search_query.trim().to_lowercase();
+        if !query.is_empty() {
+            tracks.retain(|t| {
+                t.title.to_lowercase().contains(&query)
+                    || t.artist_name().to_lowercase().contains(&query)
+                    || t.album_title().to_lowercase().contains(&query)
+            });
+        }
+
+        if let Some((col, dir)) = self.playlist_tracks_sort {
+            tracks.sort_by(|a, b| {
+                let ordering = match col {
+                    TrackSortColumn::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+                    TrackSortColumn::Artist => a
+                        .artist_name()
+                        .to_lowercase()
+                        .cmp(&b.artist_name().to_lowercase()),
+                    TrackSortColumn::Album => a
+                        .album_title()
+                        .to_lowercase()
+                        .cmp(&b.album_title().to_lowercase()),
+                    TrackSortColumn::Duration => a.duration.cmp(&b.duration),
+                    TrackSortColumn::DateAdded => a.date_added.cmp(&b.date_added),
+                };
+                if dir == SortDirection::Ascending {
+                    ordering
+                } else {
+                    ordering.reverse()
+                }
+            });
+        }
+
+        tracks
+    }
+
+    pub fn set_collection_playlists(&mut self, items: Vec<PlaylistItem>) {
+        self.total_collection_playlists = items.len() as u64;
+        self.collection_playlists = items;
+        self.is_loading_playlists = false;
+        self.error_message = None;
+    }
+
+    pub fn set_folder_items(&mut self, items: Vec<PlaylistItem>) {
+        self.folder_items = items;
+        self.is_loading_folder_items = false;
+        self.error_message = None;
+    }
+
+    pub fn set_playlist_tracks(&mut self, tracks: Vec<Track>) {
+        self.playlist_tracks = tracks;
+        self.is_loading_playlist_tracks = false;
+        self.error_message = None;
+    }
+
+    pub fn select_playlist(&mut self, playlist: Playlist) {
+        self.selected_playlist = Some(playlist);
+        self.playlist_tracks.clear();
+        self.playlist_tracks_sort = None;
+        self.playlist_track_search_query.clear();
+        self.is_loading_playlist_tracks = true;
+        self.error_message = None;
+    }
+
+    pub fn close_playlist_detail(&mut self) {
+        self.selected_playlist = None;
+        self.playlist_tracks.clear();
+        self.playlist_tracks_sort = None;
+        self.playlist_track_search_query.clear();
+        self.is_loading_playlist_tracks = false;
+    }
+
+    pub fn select_folder(&mut self, folder: Folder) {
+        self.selected_folder = Some(folder);
+        self.folder_items.clear();
+        self.is_loading_folder_items = true;
+        self.error_message = None;
+    }
+
+    pub fn close_folder_detail(&mut self) {
+        self.selected_folder = None;
+        self.folder_items.clear();
+        self.is_loading_folder_items = false;
+    }
+
+    pub fn sort_playlist_tracks(&mut self, col: TrackSortColumn) {
+        self.playlist_tracks_sort = match self.playlist_tracks_sort {
+            Some((current_col, current_dir)) if current_col == col => {
+                Some((col, current_dir.toggle()))
+            }
+            _ => Some((col, SortDirection::Ascending)),
+        };
+    }
+
+    pub fn prompt_create_playlist(&mut self) {
+        self.is_new_menu_open = false;
+        self.is_create_playlist_modal_open = true;
+        self.is_create_folder_modal_open = false;
+        self.new_playlist_title.clear();
+        self.new_playlist_description.clear();
+    }
+
+    pub fn prompt_create_folder(&mut self) {
+        self.is_new_menu_open = false;
+        self.is_create_folder_modal_open = true;
+        self.is_create_playlist_modal_open = false;
+        self.new_folder_name.clear();
+    }
+
+    pub fn close_create_modal(&mut self) {
+        self.is_create_playlist_modal_open = false;
+        self.is_create_folder_modal_open = false;
+        self.new_playlist_title.clear();
+        self.new_playlist_description.clear();
+        self.new_folder_name.clear();
+    }
+
+    pub fn sync_visible_playlist_covers(&mut self) -> Vec<(String, String)> {
+        let items = if self.selected_folder.is_some() {
+            self.display_folder_playlists()
+        } else {
+            self.display_playlists()
+        };
+
+        if items.is_empty() {
+            let selected_uuid = self.selected_playlist.as_ref().map(|p| p.uuid.clone());
+            self.playlist_covers
+                .retain(|uuid, _| selected_uuid.as_ref() == Some(uuid));
+            self.in_flight_playlist_covers.clear();
+            return Vec::new();
+        }
+
+        let (cols, _, cover_size) = self.calculate_album_grid_layout();
+        let row_stride = cover_size + 100.0;
+
+        let first_visible_row = (self.playlists_scroll_y / row_stride).floor() as usize;
+        let viewport_h = if self.playlists_viewport_height > 0.0 {
+            self.playlists_viewport_height
+        } else {
+            800.0
+        };
+        let visible_rows = ((viewport_h / row_stride).ceil() as usize).max(1);
+
+        let start_row = first_visible_row.saturating_sub(1);
+        let end_row = first_visible_row + visible_rows + 2;
+
+        let start_idx = start_row * cols;
+        let end_idx = (end_row * cols).min(items.len());
+
+        let visible_items: Vec<(String, Option<String>)> = if start_idx < items.len() {
+            items[start_idx..end_idx]
+                .iter()
+                .filter_map(|item| match item {
+                    PlaylistItem::Playlist(p) => Some((p.uuid.clone(), p.cover_url(320))),
+                    PlaylistItem::Folder(_) => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let visible_ids: HashSet<String> = visible_items.iter().map(|(id, _)| id.clone()).collect();
+        let selected_uuid = self.selected_playlist.as_ref().map(|p| p.uuid.clone());
+        self.playlist_covers
+            .retain(|id, _| visible_ids.contains(id) || selected_uuid.as_ref() == Some(id));
+        self.in_flight_playlist_covers
+            .retain(|id| visible_ids.contains(id));
+
+        let mut missing_covers = Vec::new();
+        for (uuid, cover_url) in visible_items {
+            if !self.playlist_covers.contains_key(&uuid)
+                && !self.in_flight_playlist_covers.contains(&uuid)
+            {
+                if let Some(url) = cover_url {
+                    self.in_flight_playlist_covers.insert(uuid.clone());
+                    missing_covers.push((uuid, url));
+                }
+            }
+        }
+
+        missing_covers
+    }
 }
 
 #[cfg(test)]
@@ -1743,7 +1981,7 @@ mod tests {
         assert!(CollectionTab::Albums.is_enabled());
         assert!(CollectionTab::Tracks.is_enabled());
         assert!(CollectionTab::Artists.is_enabled());
-        assert!(!CollectionTab::Playlists.is_enabled());
+        assert!(CollectionTab::Playlists.is_enabled());
         assert!(!CollectionTab::MixesRadio.is_enabled());
         assert!(!CollectionTab::Videos.is_enabled());
 
@@ -3009,136 +3247,28 @@ mod tests {
     }
 
     #[test]
-    fn test_save_for_later_track_toggle_and_counts() {
-        let mut state = CatalogState::default();
-
-        let track1 = Track {
-            id: 101,
-            title: "Test Track 1".into(),
-            duration: 210,
-            artist: None,
-            artists: vec![],
-            album: None,
-            track_number: Some(1),
-            volume_number: Some(1),
-            audio_quality: None,
-            media_metadata: None,
-            explicit: false,
-            date_added: None,
-            audio_modes: vec![],
-            replay_gain: None,
-        };
-        let track2 = Track {
-            id: 102,
-            title: "Test Track 2".into(),
-            duration: 180,
-            artist: None,
-            artists: vec![],
-            album: None,
-            track_number: Some(2),
-            volume_number: Some(1),
-            audio_quality: None,
-            media_metadata: None,
-            explicit: false,
-            date_added: None,
-            audio_modes: vec![],
-            replay_gain: None,
-        };
-
-        assert_eq!(state.save_for_later_count(CollectionTab::Tracks), Some(0));
-        assert!(!state.is_track_saved_for_later(101));
-
-        // Toggle on
-        let added = state.toggle_save_track_for_later(track1.clone());
-        assert!(added);
-        assert!(state.is_track_saved_for_later(101));
-        assert_eq!(state.save_for_later_count(CollectionTab::Tracks), Some(1));
-        assert_eq!(state.saved_tracks.len(), 1);
-
-        // Add second track
-        state.toggle_save_track_for_later(track2.clone());
-        assert_eq!(state.save_for_later_count(CollectionTab::Tracks), Some(2));
-        assert!(state.is_track_saved_for_later(102));
-
-        // Toggle off first track
-        let removed = state.toggle_save_track_for_later(track1);
-        assert!(!removed);
-        assert!(!state.is_track_saved_for_later(101));
-        assert!(state.is_track_saved_for_later(102));
-        assert_eq!(state.save_for_later_count(CollectionTab::Tracks), Some(1));
-    }
-
-    #[test]
-    fn test_save_for_later_album_and_artist_toggle() {
-        let mut state = CatalogState::default();
-
-        let album = Album {
-            id: 501,
-            title: "Saved Album".into(),
-            cover: None,
-            artist: None,
-            artists: vec![],
-            duration: Some(1800),
-            number_of_tracks: Some(10),
-            release_date: Some("2024-01-01".into()),
-            audio_quality: None,
-            media_metadata: None,
-            explicit: false,
-            album_type: None,
-        };
-
-        let artist = Artist {
-            id: 801,
-            name: "Saved Artist".into(),
-            picture: None,
-        };
-
-        assert_eq!(state.save_for_later_count(CollectionTab::Albums), Some(0));
-        assert_eq!(state.save_for_later_count(CollectionTab::Artists), Some(0));
-
-        // Toggle album on
-        assert!(state.toggle_save_album_for_later(album.clone()));
-        assert!(state.is_album_saved_for_later(501));
-        assert_eq!(state.save_for_later_count(CollectionTab::Albums), Some(1));
-
-        // Toggle artist on
-        assert!(state.toggle_save_artist_for_later(artist.clone()));
-        assert!(state.is_artist_saved_for_later(801));
-        assert_eq!(state.save_for_later_count(CollectionTab::Artists), Some(1));
-
-        // Toggle off
-        assert!(!state.toggle_save_album_for_later(album));
-        assert_eq!(state.save_for_later_count(CollectionTab::Albums), Some(0));
-        assert!(!state.is_album_saved_for_later(501));
-
-        assert!(!state.toggle_save_artist_for_later(artist));
-        assert_eq!(state.save_for_later_count(CollectionTab::Artists), Some(0));
-        assert!(!state.is_artist_saved_for_later(801));
-    }
-
-    #[test]
-    fn test_save_for_later_navigation_history() {
+    fn test_navigation_history() {
         let mut history = NavigationHistory::new();
         assert_eq!(
             *history.current(),
             ViewRoute::Collection(CollectionTab::Tracks)
         );
 
-        history.navigate_to(ViewRoute::SaveForLater(CollectionTab::Tracks));
+        history.navigate_to(ViewRoute::Collection(CollectionTab::Albums));
         assert_eq!(
             *history.current(),
-            ViewRoute::SaveForLater(CollectionTab::Tracks)
+            ViewRoute::Collection(CollectionTab::Albums)
         );
         assert!(history.can_go_back());
 
-        history.navigate_to(ViewRoute::SaveForLater(CollectionTab::Albums));
+        history.navigate_to(ViewRoute::Collection(CollectionTab::Artists));
         assert_eq!(
             *history.current(),
-            ViewRoute::SaveForLater(CollectionTab::Albums)
+            ViewRoute::Collection(CollectionTab::Artists)
         );
 
         let prev = history.go_back();
-        assert_eq!(prev, Some(&ViewRoute::SaveForLater(CollectionTab::Tracks)));
+        assert_eq!(prev, Some(&ViewRoute::Collection(CollectionTab::Albums)));
     }
 
     #[test]
@@ -3157,6 +3287,8 @@ mod tests {
             album_title: Arc::from("Homework"),
             album_cover: None,
             date_added: Some(Arc::from("2024-01-01T00:00:00Z")),
+            audio_quality: Some(api::AudioQuality::Lossless),
+            media_metadata: None,
             search_key: Arc::from("around the world daft punk homework"),
         };
 
@@ -3170,6 +3302,8 @@ mod tests {
             album_title: Arc::from("Random Access Memories"),
             album_cover: None,
             date_added: Some(Arc::from("2024-02-01T00:00:00Z")),
+            audio_quality: Some(api::AudioQuality::Lossless),
+            media_metadata: None,
             search_key: Arc::from("get lucky daft punk random access memories"),
         };
 
@@ -3183,6 +3317,8 @@ mod tests {
             album_title: Arc::from("Currents"),
             album_cover: None,
             date_added: Some(Arc::from("2024-03-01T00:00:00Z")),
+            audio_quality: Some(api::AudioQuality::Lossless),
+            media_metadata: None,
             search_key: Arc::from("let it happen tame impala currents"),
         };
 
@@ -3261,6 +3397,8 @@ mod tests {
             album_title: Arc::from("Unknown Album"),
             album_cover: None,
             date_added: None,
+            audio_quality: Some(api::AudioQuality::Lossless),
+            media_metadata: None,
             search_key: Arc::from("secret track artist b unknown album"),
         };
         state.compact_tracks = vec![compact_track];
@@ -3327,6 +3465,10 @@ mod tests {
             album_title: Arc::from("For Lack of a Better Name"),
             album_cover: Some(Arc::from("cover-uuid")),
             date_added: Some(Arc::from("2024-05-10T12:00:00Z")),
+            audio_quality: Some(api::AudioQuality::Lossless),
+            media_metadata: Some(api::MediaMetadata {
+                tags: vec!["LOSSLESS".into()],
+            }),
             search_key: Arc::from("strobe deadmau5 for lack of a better name"),
         };
 
@@ -3337,5 +3479,166 @@ mod tests {
         assert_eq!(track.artist_name(), "deadmau5");
         assert_eq!(track.album_title(), "For Lack of a Better Name");
         assert!(track.cover_url(160).is_some());
+        assert!(track.supports_lossless());
+        assert!(track
+            .available_quality_tiers()
+            .contains(&api::TidalQualityTier::High));
+    }
+
+    #[test]
+    fn test_playlist_and_folder_state_management() {
+        let mut state = CatalogState::new();
+
+        assert_eq!(state.collection_count(CollectionTab::Playlists), None);
+
+        let p1 = Playlist {
+            uuid: "p1".into(),
+            title: "Chill Vibes".into(),
+            description: Some("relaxing".into()),
+            creator: Some(api::PlaylistCreator {
+                id: Some(10),
+                name: Some("Azula".into()),
+            }),
+            duration: Some(1200),
+            number_of_tracks: Some(10),
+            number_of_videos: None,
+            image: Some("img1".into()),
+            square_image: None,
+            custom_image_url: None,
+            created: Some("2024-01-01T00:00:00Z".into()),
+            last_updated: Some("2024-03-01T00:00:00Z".into()),
+        };
+
+        let f1 = Folder {
+            id: "f1".into(),
+            name: "Electronic".into(),
+            total_number_of_items: 2,
+            created_at: Some("2024-01-02T00:00:00Z".into()),
+            last_modified_at: Some("2024-02-01T00:00:00Z".into()),
+        };
+
+        state.set_collection_playlists(vec![
+            PlaylistItem::Playlist(p1.clone()),
+            PlaylistItem::Folder(f1.clone()),
+        ]);
+
+        assert_eq!(state.collection_count(CollectionTab::Playlists), Some(2));
+        assert_eq!(state.display_playlists().len(), 2);
+
+        // Select playlist
+        state.select_playlist(p1.clone());
+        assert_eq!(
+            state.selected_playlist.as_ref().map(|p| &p.uuid),
+            Some(&"p1".to_string())
+        );
+        assert!(state.is_loading_playlist_tracks);
+
+        state.close_playlist_detail();
+        assert!(state.selected_playlist.is_none());
+        assert!(!state.is_loading_playlist_tracks);
+
+        // Select folder
+        state.select_folder(f1.clone());
+        assert_eq!(
+            state.selected_folder.as_ref().map(|f| &f.id),
+            Some(&"f1".to_string())
+        );
+        assert!(state.is_loading_folder_items);
+
+        state.close_folder_detail();
+        assert!(state.selected_folder.is_none());
+        assert!(!state.is_loading_folder_items);
+
+        // Modals
+        state.prompt_create_playlist();
+        assert!(state.is_create_playlist_modal_open);
+        assert!(!state.is_create_folder_modal_open);
+        state.close_create_modal();
+        assert!(!state.is_create_playlist_modal_open);
+
+        state.prompt_create_folder();
+        assert!(state.is_create_folder_modal_open);
+        state.close_create_modal();
+        assert!(!state.is_create_folder_modal_open);
+    }
+
+    #[test]
+    fn test_playlist_sorting_and_filtering() {
+        let mut state = CatalogState::new();
+
+        let p1 = Playlist {
+            uuid: "p1".into(),
+            title: "Alpha".into(),
+            description: None,
+            creator: Some(api::PlaylistCreator {
+                id: Some(1),
+                name: Some("Alice".into()),
+            }),
+            duration: Some(100),
+            number_of_tracks: Some(5),
+            number_of_videos: None,
+            image: None,
+            square_image: None,
+            custom_image_url: None,
+            created: Some("2023-01-01T00:00:00Z".into()),
+            last_updated: Some("2024-05-01T00:00:00Z".into()),
+        };
+
+        let p2 = Playlist {
+            uuid: "p2".into(),
+            title: "Beta".into(),
+            description: None,
+            creator: Some(api::PlaylistCreator {
+                id: Some(2),
+                name: Some("Bob".into()),
+            }),
+            duration: Some(200),
+            number_of_tracks: Some(8),
+            number_of_videos: None,
+            image: None,
+            square_image: None,
+            custom_image_url: None,
+            created: Some("2024-01-01T00:00:00Z".into()),
+            last_updated: Some("2024-01-01T00:00:00Z".into()),
+        };
+
+        state
+            .set_collection_playlists(vec![PlaylistItem::Playlist(p1), PlaylistItem::Playlist(p2)]);
+
+        // Default: DateUpdated Descending -> Alpha ("2024-05") before Beta ("2024-01")
+        let displayed = state.display_playlists();
+        assert_eq!(displayed[0].title(), "Alpha");
+        assert_eq!(displayed[1].title(), "Beta");
+
+        // Sort by Title
+        state.select_playlist_sort(PlaylistSortColumn::Title);
+        assert_eq!(
+            state.playlists_sort,
+            (PlaylistSortColumn::Title, SortDirection::Ascending)
+        );
+        let displayed = state.display_playlists();
+        assert_eq!(displayed[0].title(), "Alpha");
+        assert_eq!(displayed[1].title(), "Beta");
+
+        // Toggle Title -> Descending
+        state.select_playlist_sort(PlaylistSortColumn::Title);
+        assert_eq!(
+            state.playlists_sort,
+            (PlaylistSortColumn::Title, SortDirection::Descending)
+        );
+        let displayed = state.display_playlists();
+        assert_eq!(displayed[0].title(), "Beta");
+        assert_eq!(displayed[1].title(), "Alpha");
+
+        // Filter by search query
+        state.playlist_search_query = "bob".into();
+        let displayed = state.display_playlists();
+        assert_eq!(displayed.len(), 1);
+        assert_eq!(displayed[0].title(), "Beta");
+
+        state.playlist_search_query = "alph".into();
+        let displayed = state.display_playlists();
+        assert_eq!(displayed.len(), 1);
+        assert_eq!(displayed[0].title(), "Alpha");
     }
 }

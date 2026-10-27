@@ -318,36 +318,6 @@ pub fn view_tracks_table<'a>(
                 .style(theme::heart_button(is_liked)),
             );
 
-            let is_saved = catalog.is_track_saved_for_later(track_id);
-            let tag_icon_str = if is_saved {
-                icons::ICON_TAG_FILLED
-            } else {
-                icons::ICON_TAG
-            };
-            let tag_icon_color = if is_saved {
-                theme::COLOR_ACCENT_TEAL
-            } else {
-                theme::COLOR_TEXT_MUTED
-            };
-            let tag_btn: Element<'a, Message> = with_pointer(
-                button(
-                    container(icons::icon(tag_icon_str, 14.0, maybe_dim(tag_icon_color)))
-                        .center_x(Length::Fill)
-                        .center_y(Length::Fill),
-                )
-                .width(Length::Fixed(24.0))
-                .height(Length::Fixed(24.0))
-                .padding(0)
-                .on_press_maybe(
-                    (!is_dimmed).then_some(Message::ToggleSaveTrackForLater(track_obj.clone())),
-                )
-                .style(theme::heart_button(is_saved)),
-            );
-
-            let actions_btn = row![tag_btn, heart_btn]
-                .spacing(6)
-                .align_y(Alignment::Center);
-
             let track_content = row![
                 text(format!("{:02}", actual_idx + 1))
                     .size(11)
@@ -400,7 +370,7 @@ pub fn view_tracks_table<'a>(
                     }))
                     .align_x(Alignment::End)
                     .width(Length::Fixed(76.0)),
-                container(actions_btn)
+                container(heart_btn)
                     .center_y(Length::Fixed(20.0))
                     .center_x(Length::Fixed(60.0))
                     .width(Length::Fixed(60.0)),

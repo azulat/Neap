@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use super::track::{format_date_added, Album, Artist, Track};
+use super::track::{format_date_added, Album, Artist, AudioQuality, MediaMetadata, Track};
 
 /// Ultra-compact track metadata representation for indexing and searching.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +19,8 @@ pub struct CompactTrack {
     pub album_title: Arc<str>,
     pub album_cover: Option<Arc<str>>,
     pub date_added: Option<Arc<str>>,
+    pub audio_quality: Option<AudioQuality>,
+    pub media_metadata: Option<MediaMetadata>,
     pub search_key: Arc<str>,
 }
 
@@ -80,8 +82,8 @@ impl CompactTrack {
             }),
             track_number: None,
             volume_number: None,
-            audio_quality: None,
-            media_metadata: None,
+            audio_quality: self.audio_quality,
+            media_metadata: self.media_metadata.clone(),
             audio_modes: Vec::new(),
             explicit: false,
             replay_gain: None,

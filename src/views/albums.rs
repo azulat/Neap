@@ -13,6 +13,7 @@ use crate::pointer::with_pointer;
 use crate::state::{AlbumSortColumn, CatalogState, SortDirection, TrackSortColumn};
 use crate::theme;
 use crate::views::cards;
+use crate::views::dropdown;
 
 fn sort_album_header_cell<'a>(
     label: &'static str,
@@ -118,53 +119,19 @@ fn view_album_toolbar<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
         search_row = search_row.push(clear_btn);
     }
 
+    let search_container = container(search_row).width(Length::Fixed(310.0));
+
     let (col, dir) = catalog.albums_sort;
-    let sort_svg = match dir {
-        SortDirection::Ascending => icons::ICON_SORT_ASC,
-        SortDirection::Descending => icons::ICON_SORT_DESC,
-    };
-
-    let trigger_content = row![
-        text(col.label())
-            .size(11)
-            .font(theme::FONT_MONO)
-            .color(theme::COLOR_TEXT_PRIMARY),
-        horizontal_space(),
-        icons::icon(sort_svg, 10.0, theme::COLOR_ACCENT_TEAL),
-    ]
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
-
-    let trigger_btn = with_pointer(
-        button(
-            container(trigger_content)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_y(Length::Fill),
-        )
-        .width(Length::Fixed(144.0))
-        .height(Length::Fixed(28.0))
-        .padding(Padding {
-            top: 0.0,
-            right: 10.0,
-            bottom: 0.0,
-            left: 10.0,
-        })
-        .on_press(Message::ToggleAlbumSortMenu)
-        .style(theme::sort_trigger_button(catalog.is_album_sort_menu_open)),
+    let sort_section = dropdown::view_sort_dropdown_trigger(
+        col,
+        dir,
+        &AlbumSortColumn::OPTIONS,
+        catalog.is_album_sort_menu_open,
+        Message::ToggleAlbumSortMenu,
     );
 
-    let sort_section = row![
-        text("Sort by:")
-            .size(11)
-            .font(theme::FONT_MONO)
-            .color(theme::COLOR_TEXT_MUTED),
-        trigger_btn,
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    row![search_row, horizontal_space(), sort_section]
+    row![search_container, sort_section, horizontal_space()]
+        .spacing(24)
         .width(Length::Fill)
         .align_y(Alignment::Center)
         .into()
@@ -305,107 +272,19 @@ pub fn view_album_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
         .height(Length::Fill);
 
     if catalog.is_album_sort_menu_open {
-        let mut menu_col = column![].spacing(2);
-        for sort_col in AlbumSortColumn::ALL {
-            let is_active = catalog.albums_sort.0 == sort_col;
-            let dir = catalog.albums_sort.1;
-            let sort_svg = match dir {
-                SortDirection::Ascending => icons::ICON_SORT_ASC,
-                SortDirection::Descending => icons::ICON_SORT_DESC,
-            };
-
-            let mut row_content = row![
-                text(sort_col.label()).size(11).font(theme::FONT_MONO),
-                horizontal_space(),
-            ]
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
-
-            if is_active {
-                row_content =
-                    row_content.push(icons::icon(sort_svg, 10.0, theme::COLOR_ACCENT_TEAL));
-            }
-
-            let item_btn = with_pointer(
-                button(
-                    container(row_content)
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .center_y(Length::Fill),
-                )
-                .width(Length::Fill)
-                .height(Length::Fixed(28.0))
-                .padding(Padding {
-                    top: 0.0,
-                    right: 10.0,
-                    bottom: 0.0,
-                    left: 10.0,
-                })
-                .on_press(Message::SelectAlbumSort(sort_col))
-                .style(theme::sort_menu_item_button(is_active)),
-            );
-
-            menu_col = menu_col.push(item_btn);
-        }
-
-        let menu_container = container(menu_col)
-            .width(Length::Fixed(144.0))
-            .padding(4)
-            .style(theme::sort_menu_container);
-
-        // Full-view backdrop button that catches any clicks on toolbar, grid, etc.
-        let full_backdrop = button(
-            container(horizontal_space())
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(0)
-        .on_press(Message::CloseAlbumSortMenu)
-        .style(theme::transparent_backdrop_button);
-
-        // Backdrop on the remaining row space to the left of the menu container
-        let left_backdrop = button(
-            container(horizontal_space())
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(0)
-        .on_press(Message::CloseAlbumSortMenu)
-        .style(theme::transparent_backdrop_button);
-
-        let menu_row = row![left_backdrop, menu_container]
-            .width(Length::Fill)
-            .align_y(Alignment::Start);
-
-        let menu_layer = container(
-            column![
-                // Offset vertically below the toolbar (toolbar ~28px + 12px spacing = 40px)
-                vertical_space().height(Length::Fixed(38.0)),
-                menu_row,
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-        let stacked = stack![main_view, full_backdrop, menu_layer]
-            .width(Length::Fill)
-            .height(Length::Fill);
-
-        container(stacked)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        let (col, dir) = catalog.albums_sort;
+        let menu_layer = dropdown::view_sort_menu_layer(
+            col,
+            dir,
+            &AlbumSortColumn::OPTIONS,
+            398.0,
+            38.0,
+            Message::CloseAlbumSortMenu,
+            Message::SelectAlbumSort,
+        );
+        stack![main_view, menu_layer].into()
     } else {
-        container(main_view)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        main_view.into()
     }
 }
 
@@ -573,65 +452,9 @@ pub fn view_album_detail<'a>(
         )
     };
 
-    let is_album_saved = catalog.is_album_saved_for_later(album.id);
-    let tag_album_btn: Element<'a, Message> = if is_tracks_loading {
-        button(
-            container(icons::icon(
-                if is_album_saved {
-                    icons::ICON_TAG_FILLED
-                } else {
-                    icons::ICON_TAG
-                },
-                16.0,
-                maybe_dim(if is_album_saved {
-                    theme::COLOR_ACCENT_TEAL
-                } else {
-                    theme::COLOR_TEXT_MUTED
-                }),
-            ))
-            .center_x(Length::Fill)
-            .center_y(Length::Fill),
-        )
-        .width(Length::Fixed(32.0))
-        .height(Length::Fixed(32.0))
-        .padding(0)
-        .style(theme::heart_button(is_album_saved))
-        .into()
-    } else {
-        with_pointer(
-            button(
-                container(icons::icon(
-                    if is_album_saved {
-                        icons::ICON_TAG_FILLED
-                    } else {
-                        icons::ICON_TAG
-                    },
-                    16.0,
-                    if is_album_saved {
-                        theme::COLOR_ACCENT_TEAL
-                    } else {
-                        theme::COLOR_TEXT_MUTED
-                    },
-                ))
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
-            )
-            .width(Length::Fixed(32.0))
-            .height(Length::Fixed(32.0))
-            .padding(0)
-            .on_press(Message::ToggleSaveAlbumForLater(album.clone()))
-            .style(theme::heart_button(is_album_saved)),
-        )
-    };
-
-    let action_buttons = row![
-        play_album_btn,
-        shuffle_album_btn,
-        heart_album_btn,
-        tag_album_btn
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    let action_buttons = row![play_album_btn, shuffle_album_btn, heart_album_btn]
+        .spacing(8)
+        .align_y(Alignment::Center);
 
     let cover_col = column![cover_element, action_buttons]
         .spacing(10)
@@ -851,36 +674,6 @@ pub fn view_album_detail<'a>(
                 .style(theme::heart_button(is_liked)),
             );
 
-            let is_saved = catalog.is_track_saved_for_later(track.id);
-            let tag_icon_str = if is_saved {
-                icons::ICON_TAG_FILLED
-            } else {
-                icons::ICON_TAG
-            };
-            let tag_icon_color = if is_saved {
-                theme::COLOR_ACCENT_TEAL
-            } else {
-                theme::COLOR_TEXT_MUTED
-            };
-            let tag_btn: Element<'a, Message> = with_pointer(
-                button(
-                    container(icons::icon(tag_icon_str, 14.0, maybe_dim(tag_icon_color)))
-                        .center_x(Length::Fill)
-                        .center_y(Length::Fill),
-                )
-                .width(Length::Fixed(24.0))
-                .height(Length::Fixed(24.0))
-                .padding(0)
-                .on_press_maybe(
-                    (!is_tracks_loading).then_some(Message::ToggleSaveTrackForLater(track.clone())),
-                )
-                .style(theme::heart_button(is_saved)),
-            );
-
-            let actions_btn = row![tag_btn, heart_btn]
-                .spacing(6)
-                .align_y(Alignment::Center);
-
             let track_content = row![
                 text(format!("{:02}", track_num))
                     .size(11)
@@ -919,7 +712,7 @@ pub fn view_album_detail<'a>(
                     }))
                     .align_x(Alignment::End)
                     .width(Length::Fixed(76.0)),
-                container(actions_btn)
+                container(heart_btn)
                     .center_y(Length::Fixed(20.0))
                     .center_x(Length::Fixed(60.0))
                     .width(Length::Fixed(60.0)),

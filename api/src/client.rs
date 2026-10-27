@@ -13,10 +13,12 @@ use crate::auth::session::AuthSession;
 use crate::error::ApiError;
 use crate::models::auth::{DeviceAuthPollStatus, DeviceAuthResponse, TokenResponse};
 use crate::models::compact::{CompactAlbum, CompactArtist, CompactTrack};
+use crate::models::playlist::{FolderCollectionResponse, Playlist, PlaylistItem};
 use crate::models::track::{
     sanitize_bio_markup, Album, AlbumTracksResponse, Artist, ArtistAlbumsResponse, ArtistBio,
     ArtistTracksResponse, AudioQuality, FavoriteAlbumsResponse, FavoriteArtistsResponse,
-    FavoriteTracksResponse, PaginatedPage, PlaybackInfo, PlaybackStream, Track, TrackSearchResult,
+    FavoriteTracksResponse, MediaMetadata, PaginatedPage, PlaybackInfo, PlaybackStream, Track,
+    TrackSearchResult,
 };
 
 /// Primary client for interacting with the Tidal API and authentication services.
@@ -486,6 +488,10 @@ impl TidalClient {
             artist: Option<CompactArtistData>,
             #[serde(default)]
             album: Option<CompactAlbumData>,
+            #[serde(default)]
+            audio_quality: Option<AudioQuality>,
+            #[serde(default)]
+            media_metadata: Option<MediaMetadata>,
         }
 
         #[derive(serde::Deserialize)]
@@ -589,6 +595,8 @@ impl TidalClient {
                     album_title,
                     album_cover,
                     date_added,
+                    audio_quality: item.audio_quality,
+                    media_metadata: item.media_metadata,
                     search_key,
                 });
             }
@@ -1507,5 +1515,169 @@ impl TidalClient {
                 })
             }
         }
+    }
+
+    /// Retrieve playlist and folder items for a folder (e.g. "root" or a folder UUID).
+    pub async fn get_collection_playlists_and_folders(
+        &self,
+        folder_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<FolderCollectionResponse, ApiError> {
+        let (_, country, _) = self.auth_context().await?;
+        let base_url = "https://api.tidal.com/v2/my-collection/playlists/folders";
+        let mut query_params = vec![("folderId", folder_id), ("limit", "50")];
+        if let Some(ref c) = country {
+            query_params.push(("countryCode", c.as_str()));
+        }
+        if let Some(cur) = cursor {
+            query_params.push(("cursor", cur));
+        }
+
+        let resp = self.send_authenticated_get(base_url, &query_params).await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if !status.is_success() {
+            return Err(ApiError::from_http_response(status.as_u16(), body));
+        }
+
+        let parsed: FolderCollectionResponse = serde_json::from_str(&body)?;
+        Ok(parsed)
+    }
+
+    /// Retrieve all playlist and folder items for a folder by traversing cursors.
+    pub async fn get_all_folder_items(
+        &self,
+        folder_id: &str,
+    ) -> Result<Vec<PlaylistItem>, ApiError> {
+        let mut all_items = Vec::new();
+        let mut cursor: Option<String> = None;
+
+        loop {
+            let res = self
+                .get_collection_playlists_and_folders(folder_id, cursor.as_deref())
+                .await?;
+            let count = res.items.len();
+            for raw in res.items {
+                if let Ok(item) = raw.into_playlist_item() {
+                    all_items.push(item);
+                }
+            }
+
+            if count == 0 || res.cursor.is_none() || res.cursor == cursor {
+                break;
+            }
+            cursor = res.cursor;
+        }
+
+        Ok(all_items)
+    }
+
+    /// Retrieve tracks for a playlist.
+    pub async fn get_playlist_tracks(&self, playlist_uuid: &str) -> Result<Vec<Track>, ApiError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PlaylistTracksPayload {
+            pub items: Vec<Track>,
+            pub total_number_of_items: u64,
+        }
+
+        let (_, country, _) = self.auth_context().await?;
+        let base = self.config.api_base_url.trim_end_matches('/');
+        let url = format!("{base}/playlists/{playlist_uuid}/tracks");
+
+        let mut all_tracks = Vec::new();
+        let mut offset = 0u32;
+        let limit = 100u32;
+
+        loop {
+            let offset_str = offset.to_string();
+            let limit_str = limit.to_string();
+            let mut query_params = vec![
+                ("limit", limit_str.as_str()),
+                ("offset", offset_str.as_str()),
+            ];
+            if let Some(ref c) = country {
+                query_params.push(("countryCode", c.as_str()));
+            }
+
+            let resp = self.send_authenticated_get(&url, &query_params).await?;
+            let status = resp.status();
+            let body = resp.text().await?;
+            if !status.is_success() {
+                return Err(ApiError::from_http_response(status.as_u16(), body));
+            }
+
+            let payload: PlaylistTracksPayload = serde_json::from_str(&body)?;
+            let total = payload.total_number_of_items;
+            let count = payload.items.len();
+            all_tracks.extend(payload.items);
+
+            offset += count as u32;
+            if count == 0 || (offset as u64) >= total {
+                break;
+            }
+        }
+
+        Ok(all_tracks)
+    }
+
+    /// Create a new playlist.
+    pub async fn create_playlist(
+        &self,
+        title: &str,
+        description: &str,
+    ) -> Result<Playlist, ApiError> {
+        let (token, country, user_id) = self.auth_context().await?;
+        let user_id = user_id.ok_or(ApiError::Unauthorized)?;
+        let base = self.config.api_base_url.trim_end_matches('/');
+        let mut url = format!("{base}/users/{user_id}/playlists");
+        if let Some(c) = country {
+            url.push_str(&format!("?countryCode={c}"));
+        }
+
+        let form_params = [("title", title), ("description", description)];
+
+        let req = self
+            .http
+            .post(&url)
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+            .form(&form_params);
+
+        let resp = req.send().await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if !status.is_success() {
+            return Err(ApiError::from_http_response(status.as_u16(), body));
+        }
+
+        let playlist: Playlist = serde_json::from_str(&body)?;
+        Ok(playlist)
+    }
+
+    /// Create a new folder.
+    pub async fn create_folder(&self, name: &str) -> Result<(), ApiError> {
+        let (token, country, _) = self.auth_context().await?;
+        let mut url =
+            "https://api.tidal.com/v2/my-collection/playlists/folders/create-folder".to_string();
+        if let Some(c) = country {
+            url.push_str(&format!("?countryCode={c}"));
+        }
+
+        let form_params = [("name", name)];
+
+        let req = self
+            .http
+            .put(&url)
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+            .form(&form_params);
+
+        let resp = req.send().await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if !status.is_success() {
+            return Err(ApiError::from_http_response(status.as_u16(), body));
+        }
+
+        Ok(())
     }
 }

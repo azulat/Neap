@@ -254,7 +254,9 @@ impl Track {
     /// Returns the Tidal user quality tiers (Low, High, Max) supported by this track.
     pub fn available_quality_tiers(&self) -> Vec<TidalQualityTier> {
         let mut tiers = vec![TidalQualityTier::Low];
-        if self.supports_lossless() {
+        if self.supports_lossless()
+            || (self.audio_quality.is_none() && self.media_metadata.is_none())
+        {
             tiers.push(TidalQualityTier::High);
         }
         if self.supports_hi_res() {

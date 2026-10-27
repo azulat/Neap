@@ -277,8 +277,18 @@ impl Read for StreamReader {
                 self.position += to_read as u64;
                 guard.reader_pos = self.position;
 
-                // Compact window behind reader position if it exceeds keep_behind_bytes
-                if guard.reader_pos > guard.window_offset + guard.keep_behind_bytes as u64 {
+                // Compact window behind reader position if it exceeds keep_behind_bytes.
+                // Never compact/drain if the stream fits within normal memory bounds (<= 35 MB) or if finished;
+                // keeping the full stream in memory enables transparent random-access seeks across MP4 sample tables
+                // and FLAC headers without false EOF errors or needing repeated HTTP Range requests.
+                let fits_in_memory = guard
+                    .total_len
+                    .map(|l| l <= 35 * 1024 * 1024)
+                    .unwrap_or(guard.window.len() < 35 * 1024 * 1024);
+                if !guard.is_finished
+                    && !fits_in_memory
+                    && guard.reader_pos > guard.window_offset + guard.keep_behind_bytes as u64
+                {
                     let discard =
                         (guard.reader_pos - guard.window_offset - guard.keep_behind_bytes as u64)
                             as usize;
@@ -296,6 +306,19 @@ impl Read for StreamReader {
             if guard.is_finished {
                 if let Some(ref err) = guard.error {
                     return Err(std::io::Error::other(err.clone()));
+                }
+                // If pos was drained behind window_offset, request range seek backwards
+                if pos < guard.window_offset {
+                    if guard.seek_request.is_none() {
+                        guard.seek_request = Some(pos);
+                        self.seek_notify.notify_waiters();
+                        cvar.notify_all();
+                    }
+                    let (new_guard, _) = cvar
+                        .wait_timeout(guard, Duration::from_millis(100))
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = new_guard;
+                    continue;
                 }
                 return Ok(0);
             }

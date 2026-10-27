@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
 
-use api::{DeviceAuthPollStatus, TidalClient, Track};
+use api::{DeviceAuthPollStatus, PlaylistItem, TidalClient, Track};
 use audio::{AudioEvent, AudioPlayer, PlaybackStatus};
 use iced::widget::{column, container, row};
 use iced::{Element, Length, Subscription, Task};
@@ -100,6 +100,7 @@ impl Neap {
                             Task::done(Message::LoadFavorites),
                             Task::done(Message::LoadAlbums),
                             Task::done(Message::LoadArtists),
+                            Task::done(Message::LoadPlaylists),
                             Task::done(Message::BuildSearchIndex),
                         ]);
                     }
@@ -242,9 +243,8 @@ impl Neap {
             Message::SelectTab(tab) => {
                 self.catalog.close_album_sort_menu();
                 let route = match tab {
-                    NavTab::Collection => ViewRoute::Collection(self.catalog.collection_tab),
-                    NavTab::SaveForLater => {
-                        ViewRoute::SaveForLater(self.catalog.save_for_later_tab)
+                    NavTab::Collection | NavTab::SaveForLater => {
+                        ViewRoute::Collection(self.catalog.collection_tab)
                     }
                     NavTab::Search => ViewRoute::Search,
                 };
@@ -252,6 +252,8 @@ impl Neap {
                 self.catalog.set_tab(tab);
                 self.catalog.close_album_detail();
                 self.catalog.close_artist_detail();
+                self.catalog.close_playlist_detail();
+                self.catalog.close_folder_detail();
 
                 if tab == NavTab::Collection {
                     if self.catalog.collection_tab == CollectionTab::Albums {
@@ -276,18 +278,22 @@ impl Neap {
                         } else {
                             return self.sync_and_fetch_artist_covers();
                         }
-                    }
-                } else if tab == NavTab::SaveForLater {
-                    if self.catalog.save_for_later_tab == CollectionTab::Albums {
-                        return self.sync_and_fetch_album_covers();
-                    } else if self.catalog.save_for_later_tab == CollectionTab::Artists {
-                        return self.sync_and_fetch_artist_covers();
+                    } else if self.catalog.collection_tab == CollectionTab::Playlists {
+                        if self.catalog.collection_playlists.is_empty()
+                            && !self.catalog.is_loading_playlists
+                        {
+                            return Task::done(Message::LoadPlaylists);
+                        } else {
+                            return self.sync_and_fetch_playlist_covers();
+                        }
                     }
                 }
                 Task::none()
             }
             Message::SelectCollectionTab(tab) => {
                 self.catalog.close_album_sort_menu();
+                self.catalog.close_playlist_sort_menu();
+                self.catalog.close_new_menu();
                 if !tab.is_enabled() {
                     return Task::none();
                 }
@@ -295,6 +301,8 @@ impl Neap {
                 self.catalog.set_tab(NavTab::Collection);
                 self.catalog.close_album_detail();
                 self.catalog.close_artist_detail();
+                self.catalog.close_playlist_detail();
+                self.catalog.close_folder_detail();
                 self.catalog.history.navigate_to(ViewRoute::Collection(tab));
 
                 if tab == CollectionTab::Albums {
@@ -318,26 +326,14 @@ impl Neap {
                     } else {
                         return self.sync_and_fetch_artist_covers();
                     }
-                }
-                Task::none()
-            }
-            Message::SelectSaveForLaterTab(tab) => {
-                self.catalog.close_album_sort_menu();
-                if !tab.is_enabled() {
-                    return Task::none();
-                }
-                self.catalog.save_for_later_tab = tab;
-                self.catalog.set_tab(NavTab::SaveForLater);
-                self.catalog.close_album_detail();
-                self.catalog.close_artist_detail();
-                self.catalog
-                    .history
-                    .navigate_to(ViewRoute::SaveForLater(tab));
-
-                if tab == CollectionTab::Albums {
-                    return self.sync_and_fetch_album_covers();
-                } else if tab == CollectionTab::Artists {
-                    return self.sync_and_fetch_artist_covers();
+                } else if tab == CollectionTab::Playlists {
+                    if self.catalog.collection_playlists.is_empty()
+                        && !self.catalog.is_loading_playlists
+                    {
+                        return Task::done(Message::LoadPlaylists);
+                    } else {
+                        return self.sync_and_fetch_playlist_covers();
+                    }
                 }
                 Task::none()
             }
@@ -537,62 +533,6 @@ impl Neap {
                         .set_error(format!("Failed to update favorite track: {err}"));
                 }
                 Task::none()
-            }
-
-            // --- Save for Later ---
-            Message::ToggleSaveTrackForLater(track) => {
-                self.catalog.toggle_save_track_for_later(track);
-                self.catalog.save_saved_items_to_disk();
-                Task::none()
-            }
-            Message::ToggleSaveAlbumForLater(album) => {
-                self.catalog.toggle_save_album_for_later(album);
-                self.catalog.save_saved_items_to_disk();
-                Task::none()
-            }
-            Message::ToggleSaveArtistForLater(artist) => {
-                self.catalog.toggle_save_artist_for_later(artist);
-                self.catalog.save_saved_items_to_disk();
-                Task::none()
-            }
-            Message::SavedTrackSearchInputChanged(query) => {
-                self.catalog.saved_track_search_query = query;
-                Task::none()
-            }
-            Message::ClearSavedTrackSearch => {
-                self.catalog.saved_track_search_query.clear();
-                Task::none()
-            }
-            Message::SavedAlbumSearchInputChanged(query) => {
-                self.catalog.saved_album_search_query = query;
-                Task::none()
-            }
-            Message::ClearSavedAlbumSearch => {
-                self.catalog.saved_album_search_query.clear();
-                Task::none()
-            }
-            Message::SavedArtistSearchInputChanged(query) => {
-                self.catalog.saved_artist_search_query = query;
-                Task::none()
-            }
-            Message::ClearSavedArtistSearch => {
-                self.catalog.saved_artist_search_query.clear();
-                Task::none()
-            }
-            Message::SavedTracksScrolled(viewport) => {
-                self.catalog.saved_tracks_scroll_y = viewport.absolute_offset().y;
-                self.catalog.saved_tracks_viewport_height = viewport.bounds().height;
-                Task::none()
-            }
-            Message::SavedAlbumsScrolled(viewport) => {
-                self.catalog.saved_albums_scroll_y = viewport.absolute_offset().y;
-                self.catalog.saved_albums_viewport_height = viewport.bounds().height;
-                self.sync_and_fetch_album_covers()
-            }
-            Message::SavedArtistsScrolled(viewport) => {
-                self.catalog.saved_artists_scroll_y = viewport.absolute_offset().y;
-                self.catalog.saved_artists_viewport_height = viewport.bounds().height;
-                self.sync_and_fetch_artist_covers()
             }
 
             // --- Favorite IDs Synchronization ---
@@ -1312,10 +1252,374 @@ impl Neap {
                 Task::none()
             }
 
+            // --- Playlists & Folders ---
+            Message::LoadPlaylists => {
+                self.catalog.is_loading_playlists = true;
+                self.catalog.clear_error();
+                let client = self.client.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .get_all_folder_items("root")
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::PlaylistsLoaded,
+                )
+            }
+            Message::PlaylistsLoaded(result) => {
+                self.catalog.is_loading_playlists = false;
+                match result {
+                    Ok(items) => {
+                        self.catalog.set_collection_playlists(items);
+                        return self.sync_and_fetch_playlist_covers();
+                    }
+                    Err(err) => {
+                        self.catalog
+                            .set_error(format!("Failed to load playlists: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::SelectPlaylist(playlist) => {
+                self.apply_route(ViewRoute::PlaylistDetail(Box::new(playlist)))
+            }
+            Message::ClosePlaylistDetail => {
+                if self.catalog.history.can_go_back() {
+                    Task::done(Message::NavigateBack)
+                } else {
+                    self.catalog.close_playlist_detail();
+                    self.apply_route(ViewRoute::Collection(CollectionTab::Playlists))
+                }
+            }
+            Message::SelectFolder(folder) => {
+                self.apply_route(ViewRoute::FolderDetail(Box::new(folder)))
+            }
+            Message::CloseFolderDetail => {
+                if self.catalog.history.can_go_back() {
+                    Task::done(Message::NavigateBack)
+                } else {
+                    self.catalog.close_folder_detail();
+                    self.apply_route(ViewRoute::Collection(CollectionTab::Playlists))
+                }
+            }
+            Message::PlaylistsScrolled(viewport) => {
+                let offset_y = viewport.absolute_offset().y;
+                let viewport_h = viewport.bounds().height;
+                self.catalog.playlists_scroll_y = offset_y;
+                self.catalog.playlists_viewport_height = viewport_h;
+                self.sync_and_fetch_playlist_covers()
+            }
+            Message::PlaylistCardHovered(uuid) => {
+                self.catalog.hovered_playlist_id = uuid;
+                Task::none()
+            }
+            Message::PlayPlaylist(playlist) => {
+                if self.catalog.selected_playlist.as_ref().map(|p| &p.uuid) == Some(&playlist.uuid)
+                    && !self.catalog.playlist_tracks.is_empty()
+                {
+                    self.playback
+                        .queue
+                        .set_tracks(self.catalog.playlist_tracks.clone(), Some(0));
+                    if let Some(first) = self.playback.queue.current_track() {
+                        return Task::done(Message::PlayTrack(first.clone()));
+                    }
+                } else {
+                    let client = self.client.clone();
+                    let playlist_uuid = playlist.uuid.clone();
+                    let playlist_uuid_fetch = playlist_uuid.clone();
+                    return Task::perform(
+                        async move {
+                            client
+                                .get_playlist_tracks(&playlist_uuid_fetch)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        move |res| Message::PlaylistTracksLoadedForPlay {
+                            playlist_uuid: playlist_uuid.clone(),
+                            result: res,
+                        },
+                    );
+                }
+                Task::none()
+            }
+            Message::ShufflePlaylist(playlist) => {
+                if self.catalog.selected_playlist.as_ref().map(|p| &p.uuid) == Some(&playlist.uuid)
+                    && !self.catalog.playlist_tracks.is_empty()
+                {
+                    let tracks = self.catalog.playlist_tracks.clone();
+                    if let Some(first) = self.playback.queue.play_shuffled(tracks) {
+                        return Task::done(Message::PlayTrack(first.clone()));
+                    }
+                } else {
+                    let client = self.client.clone();
+                    let playlist_uuid = playlist.uuid.clone();
+                    let playlist_uuid_fetch = playlist_uuid.clone();
+                    return Task::perform(
+                        async move {
+                            client
+                                .get_playlist_tracks(&playlist_uuid_fetch)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        move |res| Message::PlaylistTracksLoadedForShuffle {
+                            playlist_uuid: playlist_uuid.clone(),
+                            result: res,
+                        },
+                    );
+                }
+                Task::none()
+            }
+            Message::PlaylistTracksLoadedForPlay {
+                playlist_uuid,
+                result,
+            } => {
+                match result {
+                    Ok(tracks) => {
+                        if tracks.is_empty() {
+                            self.catalog
+                                .set_error("This playlist has no tracks.".to_string());
+                            return Task::none();
+                        }
+                        if self.catalog.selected_playlist.as_ref().map(|p| &p.uuid)
+                            == Some(&playlist_uuid)
+                        {
+                            self.catalog.set_playlist_tracks(tracks.clone());
+                        }
+                        self.playback.queue.set_tracks(tracks, Some(0));
+                        if let Some(first) = self.playback.queue.current_track() {
+                            return Task::done(Message::PlayTrack(first.clone()));
+                        }
+                    }
+                    Err(err) => {
+                        self.catalog.set_error(format!(
+                            "Failed to load playlist tracks for playback: {err}"
+                        ));
+                    }
+                }
+                Task::none()
+            }
+            Message::PlaylistTracksLoadedForShuffle {
+                playlist_uuid,
+                result,
+            } => {
+                match result {
+                    Ok(tracks) => {
+                        if tracks.is_empty() {
+                            self.catalog
+                                .set_error("This playlist has no tracks.".to_string());
+                            return Task::none();
+                        }
+                        if self.catalog.selected_playlist.as_ref().map(|p| &p.uuid)
+                            == Some(&playlist_uuid)
+                        {
+                            self.catalog.set_playlist_tracks(tracks.clone());
+                        }
+                        if let Some(first) = self.playback.queue.play_shuffled(tracks) {
+                            return Task::done(Message::PlayTrack(first.clone()));
+                        }
+                    }
+                    Err(err) => {
+                        self.catalog.set_error(format!(
+                            "Failed to load playlist tracks for shuffle: {err}"
+                        ));
+                    }
+                }
+                Task::none()
+            }
+            Message::PlayPlaylistTrack {
+                playlist,
+                track,
+                index,
+            } => {
+                if self.catalog.selected_playlist.as_ref().map(|p| &p.uuid) != Some(&playlist.uuid)
+                {
+                    self.catalog.select_playlist(*playlist);
+                }
+                self.playback
+                    .queue
+                    .set_tracks(self.catalog.playlist_tracks.clone(), Some(index));
+                Task::done(Message::PlayTrack(track))
+            }
+            Message::PlaylistTracksLoaded {
+                playlist_uuid,
+                result,
+            } => {
+                self.catalog.is_loading_playlist_tracks = false;
+                if self.catalog.selected_playlist.as_ref().map(|p| &p.uuid) == Some(&playlist_uuid)
+                {
+                    match result {
+                        Ok(tracks) => self.catalog.set_playlist_tracks(tracks),
+                        Err(err) => {
+                            self.catalog
+                                .set_error(format!("Failed to load playlist tracks: {err}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::FolderItemsLoaded { folder_id, result } => {
+                self.catalog.is_loading_folder_items = false;
+                if self.catalog.selected_folder.as_ref().map(|f| &f.id) == Some(&folder_id) {
+                    match result {
+                        Ok(items) => {
+                            self.catalog.set_folder_items(items);
+                            return self.sync_and_fetch_playlist_covers();
+                        }
+                        Err(err) => {
+                            self.catalog
+                                .set_error(format!("Failed to load folder items: {err}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::PlaylistCoverLoaded {
+                playlist_uuid,
+                decoded,
+            } => {
+                self.catalog
+                    .in_flight_playlist_covers
+                    .remove(&playlist_uuid);
+                if let Some((w, h, pixels)) = decoded {
+                    let handle = iced::widget::image::Handle::from_rgba(w, h, pixels);
+                    self.catalog.playlist_covers.insert(playlist_uuid, handle);
+                }
+                Task::none()
+            }
+            Message::SelectPlaylistSort(col) => {
+                self.catalog.select_playlist_sort(col);
+                self.catalog.close_playlist_sort_menu();
+                self.sync_and_fetch_playlist_covers()
+            }
+            Message::TogglePlaylistSortMenu => {
+                self.catalog.toggle_playlist_sort_menu();
+                Task::none()
+            }
+            Message::ClosePlaylistSortMenu => {
+                self.catalog.close_playlist_sort_menu();
+                Task::none()
+            }
+            Message::PlaylistSearchInputChanged(query) => {
+                self.catalog.playlist_search_query = query;
+                self.sync_and_fetch_playlist_covers()
+            }
+            Message::ClearPlaylistSearch => {
+                self.catalog.playlist_search_query.clear();
+                self.sync_and_fetch_playlist_covers()
+            }
+            Message::PlaylistTrackSearchInputChanged(query) => {
+                self.catalog.playlist_track_search_query = query;
+                Task::none()
+            }
+            Message::ClearPlaylistTrackSearch => {
+                self.catalog.playlist_track_search_query.clear();
+                Task::none()
+            }
+            Message::SortPlaylistTracks(col) => {
+                self.catalog.sort_playlist_tracks(col);
+                Task::none()
+            }
+            Message::ToggleNewMenu => {
+                self.catalog.toggle_new_menu();
+                Task::none()
+            }
+            Message::CloseNewMenu => {
+                self.catalog.close_new_menu();
+                Task::none()
+            }
+            Message::PromptCreatePlaylist => {
+                self.catalog.prompt_create_playlist();
+                Task::none()
+            }
+            Message::PromptCreateFolder => {
+                self.catalog.prompt_create_folder();
+                Task::none()
+            }
+            Message::CloseCreateModal => {
+                self.catalog.close_create_modal();
+                Task::none()
+            }
+            Message::NewPlaylistTitleChanged(title) => {
+                self.catalog.new_playlist_title = title;
+                Task::none()
+            }
+            Message::NewPlaylistDescriptionChanged(desc) => {
+                self.catalog.new_playlist_description = desc;
+                Task::none()
+            }
+            Message::NewFolderNameChanged(name) => {
+                self.catalog.new_folder_name = name;
+                Task::none()
+            }
+            Message::CreatePlaylistSubmitted => {
+                let title = self.catalog.new_playlist_title.trim().to_string();
+                if title.is_empty() {
+                    return Task::none();
+                }
+                let desc = if self.catalog.new_playlist_description.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.catalog.new_playlist_description.trim().to_string())
+                };
+                self.catalog.close_create_modal();
+                let client = self.client.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .create_playlist(&title, desc.as_deref().unwrap_or(""))
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::PlaylistCreated,
+                )
+            }
+            Message::CreateFolderSubmitted => {
+                let name = self.catalog.new_folder_name.trim().to_string();
+                if name.is_empty() {
+                    return Task::none();
+                }
+                self.catalog.close_create_modal();
+                let client = self.client.clone();
+                Task::perform(
+                    async move { client.create_folder(&name).await.map_err(|e| e.to_string()) },
+                    Message::FolderCreated,
+                )
+            }
+            Message::PlaylistCreated(res) => {
+                match res {
+                    Ok(playlist) => {
+                        self.catalog
+                            .collection_playlists
+                            .insert(0, PlaylistItem::Playlist(playlist.clone()));
+                        self.catalog.total_collection_playlists += 1;
+                        return Task::done(Message::SelectPlaylist(playlist));
+                    }
+                    Err(err) => {
+                        self.catalog
+                            .set_error(format!("Failed to create playlist: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::FolderCreated(res) => {
+                match res {
+                    Ok(()) => {
+                        return Task::done(Message::LoadPlaylists);
+                    }
+                    Err(err) => {
+                        self.catalog
+                            .set_error(format!("Failed to create folder: {err}"));
+                    }
+                }
+                Task::none()
+            }
+
             Message::WindowResized(width, height) => {
                 self.catalog.window_width = width;
                 self.catalog.albums_viewport_height = height;
                 self.catalog.artists_viewport_height = height;
+                self.catalog.playlists_viewport_height = height;
                 self.catalog.tracks_viewport_height = (height - 200.0).max(300.0);
                 if self.catalog.current_tab == NavTab::Collection {
                     if self.catalog.collection_tab == CollectionTab::Albums
@@ -1326,6 +1630,10 @@ impl Neap {
                         && self.catalog.selected_artist.is_none()
                     {
                         return self.sync_and_fetch_artist_covers();
+                    } else if self.catalog.collection_tab == CollectionTab::Playlists
+                        && self.catalog.selected_playlist.is_none()
+                    {
+                        return self.sync_and_fetch_playlist_covers();
                     }
                 }
                 Task::none()
@@ -1333,6 +1641,17 @@ impl Neap {
 
             // --- Playback Controls ---
             Message::PlayTrack(track) => {
+                let track = if let Some(fav) = self
+                    .catalog
+                    .favorite_tracks
+                    .iter()
+                    .find(|ft| ft.id == track.id)
+                {
+                    fav.clone()
+                } else {
+                    track
+                };
+
                 let track_in_artist_top = if self.catalog.selected_artist.is_some() {
                     self.catalog
                         .artist_top_tracks
@@ -1346,6 +1665,14 @@ impl Neap {
                     .album_tracks
                     .iter()
                     .position(|t| t.id == track.id);
+                let track_in_playlist = if self.catalog.selected_playlist.is_some() {
+                    self.catalog
+                        .playlist_tracks
+                        .iter()
+                        .position(|t| t.id == track.id)
+                } else {
+                    None
+                };
                 let track_in_favorites = self
                     .catalog
                     .favorite_tracks
@@ -1375,9 +1702,27 @@ impl Neap {
                     } else {
                         self.playback.queue.play_index(pos);
                     }
+                } else if let Some(pos) = track_in_playlist {
+                    if self.playback.queue.tracks() != self.catalog.playlist_tracks.as_slice() {
+                        self.playback
+                            .queue
+                            .set_tracks(self.catalog.playlist_tracks.clone(), Some(pos));
+                    } else {
+                        self.playback.queue.play_index(pos);
+                    }
                 } else if let Some(pos) = track_in_search {
-                    let queue_tracks: Vec<Track> =
-                        search_results.iter().map(|t| t.to_track()).collect();
+                    let queue_tracks: Vec<Track> = search_results
+                        .iter()
+                        .map(|t| {
+                            if let Some(fav) =
+                                self.catalog.favorite_tracks.iter().find(|ft| ft.id == t.id)
+                            {
+                                fav.clone()
+                            } else {
+                                t.to_track()
+                            }
+                        })
+                        .collect();
                     self.playback.queue.set_tracks(queue_tracks, Some(pos));
                 } else if let Some(pos) = track_in_favorites {
                     if self.playback.queue.tracks() != self.catalog.favorite_tracks.as_slice() {
@@ -1663,12 +2008,16 @@ impl Neap {
 
     fn apply_route(&mut self, route: ViewRoute) -> Task<Message> {
         self.catalog.close_album_sort_menu();
+        self.catalog.close_playlist_sort_menu();
+        self.catalog.close_new_menu();
         match route {
             ViewRoute::Collection(tab) => {
                 self.catalog.set_tab(NavTab::Collection);
                 self.catalog.collection_tab = tab;
                 self.catalog.close_album_detail();
                 self.catalog.close_artist_detail();
+                self.catalog.close_playlist_detail();
+                self.catalog.close_folder_detail();
                 if tab == CollectionTab::Albums {
                     if self.catalog.albums_sort
                         != (AlbumSortColumn::DateAdded, SortDirection::Descending)
@@ -1690,19 +2039,14 @@ impl Neap {
                     } else {
                         self.sync_and_fetch_artist_covers()
                     }
-                } else {
-                    Task::none()
-                }
-            }
-            ViewRoute::SaveForLater(tab) => {
-                self.catalog.set_tab(NavTab::SaveForLater);
-                self.catalog.save_for_later_tab = tab;
-                self.catalog.close_album_detail();
-                self.catalog.close_artist_detail();
-                if tab == CollectionTab::Albums {
-                    self.sync_and_fetch_album_covers()
-                } else if tab == CollectionTab::Artists {
-                    self.sync_and_fetch_artist_covers()
+                } else if tab == CollectionTab::Playlists {
+                    if self.catalog.collection_playlists.is_empty()
+                        && !self.catalog.is_loading_playlists
+                    {
+                        Task::done(Message::LoadPlaylists)
+                    } else {
+                        self.sync_and_fetch_playlist_covers()
+                    }
                 } else {
                     Task::none()
                 }
@@ -1712,6 +2056,8 @@ impl Neap {
                 self.catalog.set_tab(NavTab::Collection);
                 self.catalog.collection_tab = CollectionTab::Albums;
                 self.catalog.close_artist_detail();
+                self.catalog.close_playlist_detail();
+                self.catalog.close_folder_detail();
                 let album_id = album.id;
                 self.catalog.select_album(album);
                 let client = self.client.clone();
@@ -1738,6 +2084,8 @@ impl Neap {
                 self.catalog.set_tab(NavTab::Collection);
                 self.catalog.collection_tab = CollectionTab::Artists;
                 self.catalog.close_album_detail();
+                self.catalog.close_playlist_detail();
+                self.catalog.close_folder_detail();
                 let artist_id = artist.id;
                 self.catalog.select_artist(artist.clone());
                 let client = self.client.clone();
@@ -1798,10 +2146,99 @@ impl Neap {
 
                 Task::batch(tasks)
             }
+            ViewRoute::PlaylistDetail(playlist) => {
+                let playlist = *playlist;
+                self.catalog.set_tab(NavTab::Collection);
+                self.catalog.collection_tab = CollectionTab::Playlists;
+                self.catalog.close_album_detail();
+                self.catalog.close_artist_detail();
+                self.catalog.close_folder_detail();
+                let playlist_uuid = playlist.uuid.clone();
+                let playlist_uuid_fetch = playlist_uuid.clone();
+                self.catalog.select_playlist(playlist.clone());
+                let client = self.client.clone();
+
+                let mut tasks = vec![Task::perform(
+                    async move {
+                        client
+                            .get_playlist_tracks(&playlist_uuid_fetch)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |result| Message::PlaylistTracksLoaded {
+                        playlist_uuid: playlist_uuid.clone(),
+                        result,
+                    },
+                )];
+
+                if !self.catalog.playlist_covers.contains_key(&playlist.uuid) {
+                    if let Some(cover_url) = playlist.cover_url(320) {
+                        let http = self.client.http().clone();
+                        let uuid = playlist.uuid.clone();
+                        let uuid_msg = uuid.clone();
+                        tasks.push(Task::perform(
+                            async move {
+                                match http.get(&cover_url).send().await {
+                                    Ok(res) => {
+                                        if let Ok(bytes) = res.bytes().await {
+                                            tokio::task::spawn_blocking(move || {
+                                                image::load_from_memory(&bytes).ok().map(|img| {
+                                                    let rgba = img.to_rgba8();
+                                                    let (w, h) = rgba.dimensions();
+                                                    (w, h, rgba.into_raw())
+                                                })
+                                            })
+                                            .await
+                                            .ok()
+                                            .flatten()
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Err(_) => None,
+                                }
+                            },
+                            move |decoded| Message::PlaylistCoverLoaded {
+                                playlist_uuid: uuid_msg.clone(),
+                                decoded,
+                            },
+                        ));
+                    }
+                }
+
+                Task::batch(tasks)
+            }
+            ViewRoute::FolderDetail(folder) => {
+                let folder = *folder;
+                self.catalog.set_tab(NavTab::Collection);
+                self.catalog.collection_tab = CollectionTab::Playlists;
+                self.catalog.close_album_detail();
+                self.catalog.close_artist_detail();
+                self.catalog.close_playlist_detail();
+                let folder_id = folder.id.clone();
+                let folder_id_fetch = folder_id.clone();
+                self.catalog.select_folder(folder);
+                let client = self.client.clone();
+
+                Task::perform(
+                    async move {
+                        client
+                            .get_all_folder_items(&folder_id_fetch)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |result| Message::FolderItemsLoaded {
+                        folder_id: folder_id.clone(),
+                        result,
+                    },
+                )
+            }
             ViewRoute::Search => {
                 self.catalog.set_tab(NavTab::Search);
                 self.catalog.close_album_detail();
                 self.catalog.close_artist_detail();
+                self.catalog.close_playlist_detail();
+                self.catalog.close_folder_detail();
                 Task::none()
             }
         }
@@ -1841,6 +2278,50 @@ impl Neap {
                     }
                 },
                 move |decoded| Message::AlbumCoverLoaded { album_id, decoded },
+            ));
+        }
+
+        Task::batch(tasks)
+    }
+
+    fn sync_and_fetch_playlist_covers(&mut self) -> Task<Message> {
+        let missing = self.catalog.sync_visible_playlist_covers();
+        if missing.is_empty() {
+            return Task::none();
+        }
+
+        let http = self.client.http().clone();
+        let mut tasks = Vec::with_capacity(missing.len());
+
+        for (uuid, cover_url) in missing {
+            let http_clone = http.clone();
+            let uuid_msg = uuid.clone();
+            tasks.push(Task::perform(
+                async move {
+                    match http_clone.get(&cover_url).send().await {
+                        Ok(res) => {
+                            if let Ok(bytes) = res.bytes().await {
+                                tokio::task::spawn_blocking(move || {
+                                    image::load_from_memory(&bytes).ok().map(|img| {
+                                        let rgba = img.to_rgba8();
+                                        let (w, h) = rgba.dimensions();
+                                        (w, h, rgba.into_raw())
+                                    })
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            } else {
+                                None
+                            }
+                        }
+                        Err(_) => None,
+                    }
+                },
+                move |decoded| Message::PlaylistCoverLoaded {
+                    playlist_uuid: uuid_msg.clone(),
+                    decoded,
+                },
             ));
         }
 
@@ -1980,13 +2461,18 @@ impl Neap {
                         views::view_album_detail(&self.catalog, album, current_track_id)
                     } else if let Some(ref artist) = self.catalog.selected_artist {
                         views::view_artist_detail(&self.catalog, artist, current_track_id)
+                    } else if let Some(ref playlist) = self.catalog.selected_playlist {
+                        views::playlists::view_playlist_detail(
+                            &self.catalog,
+                            playlist,
+                            current_track_id,
+                        )
+                    } else if let Some(ref folder) = self.catalog.selected_folder {
+                        views::playlists::view_folder_detail(&self.catalog, folder)
                     } else {
                         match self.catalog.current_tab {
-                            NavTab::Collection => {
+                            NavTab::Collection | NavTab::SaveForLater => {
                                 views::view_collection(&self.catalog, current_track_id)
-                            }
-                            NavTab::SaveForLater => {
-                                views::view_save_for_later(&self.catalog, current_track_id)
                             }
                             NavTab::Search => views::view_search(),
                         }

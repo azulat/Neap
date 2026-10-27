@@ -2,13 +2,15 @@
 
 use api::{
     Album, Artist, AuthSession, CompactAlbum, CompactArtist, CompactTrack, DeviceAuthPollStatus,
-    DeviceAuthResponse, PaginatedPage, Track,
+    DeviceAuthResponse, Folder, PaginatedPage, Playlist, PlaylistItem, Track,
 };
 use audio::AudioEvent;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use crate::state::{AlbumSortColumn, CollectionTab, DiscographyFilter, NavTab, TrackSortColumn};
+use crate::state::{
+    AlbumSortColumn, CollectionTab, DiscographyFilter, NavTab, PlaylistSortColumn, TrackSortColumn,
+};
 
 pub type SearchIndexPayload = (Vec<CompactTrack>, Vec<CompactAlbum>, Vec<CompactArtist>);
 
@@ -28,7 +30,6 @@ pub enum Message {
     // Navigation
     SelectTab(NavTab),
     SelectCollectionTab(CollectionTab),
-    SelectSaveForLaterTab(CollectionTab),
     NavigateBack,
     NavigateForward,
 
@@ -128,6 +129,63 @@ pub enum Message {
         decoded: Option<(u32, u32, Vec<u8>)>,
     },
 
+    // Playlists & Folders
+    LoadPlaylists,
+    PlaylistsLoaded(Result<Vec<PlaylistItem>, String>),
+    SelectPlaylist(Playlist),
+    ClosePlaylistDetail,
+    SelectFolder(Folder),
+    CloseFolderDetail,
+    FolderItemsLoaded {
+        folder_id: String,
+        result: Result<Vec<PlaylistItem>, String>,
+    },
+    PlaylistTracksLoaded {
+        playlist_uuid: String,
+        result: Result<Vec<Track>, String>,
+    },
+    PlaylistTracksLoadedForPlay {
+        playlist_uuid: String,
+        result: Result<Vec<Track>, String>,
+    },
+    PlaylistTracksLoadedForShuffle {
+        playlist_uuid: String,
+        result: Result<Vec<Track>, String>,
+    },
+    PlayPlaylist(Playlist),
+    ShufflePlaylist(Playlist),
+    PlayPlaylistTrack {
+        playlist: Box<Playlist>,
+        track: Track,
+        index: usize,
+    },
+    PlaylistCardHovered(Option<String>),
+    PlaylistsScrolled(iced::widget::scrollable::Viewport),
+    PlaylistSearchInputChanged(String),
+    ClearPlaylistSearch,
+    PlaylistTrackSearchInputChanged(String),
+    ClearPlaylistTrackSearch,
+    SortPlaylistTracks(TrackSortColumn),
+    TogglePlaylistSortMenu,
+    ClosePlaylistSortMenu,
+    SelectPlaylistSort(PlaylistSortColumn),
+    ToggleNewMenu,
+    CloseNewMenu,
+    PromptCreatePlaylist,
+    PromptCreateFolder,
+    CloseCreateModal,
+    CreatePlaylistSubmitted,
+    CreateFolderSubmitted,
+    PlaylistCreated(Result<Playlist, String>),
+    FolderCreated(Result<(), String>),
+    NewPlaylistTitleChanged(String),
+    NewPlaylistDescriptionChanged(String),
+    NewFolderNameChanged(String),
+    PlaylistCoverLoaded {
+        playlist_uuid: String,
+        decoded: Option<(u32, u32, Vec<u8>)>,
+    },
+
     // Window & Viewport
     WindowResized(f32, f32),
 
@@ -154,18 +212,4 @@ pub enum Message {
 
     // Audio Engine Events
     AudioEventReceived(AudioEvent),
-
-    // Save for Later
-    ToggleSaveTrackForLater(Track),
-    ToggleSaveAlbumForLater(Album),
-    ToggleSaveArtistForLater(Artist),
-    SavedTrackSearchInputChanged(String),
-    ClearSavedTrackSearch,
-    SavedAlbumSearchInputChanged(String),
-    ClearSavedAlbumSearch,
-    SavedArtistSearchInputChanged(String),
-    ClearSavedArtistSearch,
-    SavedTracksScrolled(iced::widget::scrollable::Viewport),
-    SavedAlbumsScrolled(iced::widget::scrollable::Viewport),
-    SavedArtistsScrolled(iced::widget::scrollable::Viewport),
 }

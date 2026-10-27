@@ -267,3 +267,194 @@ pub fn view_discography_album_card<'a>(
             .style(theme::album_card_button),
     )
 }
+
+/// Card component for a Playlist.
+/// Displays: Cover Art (or fallback), Hover Play Button, Title, Creator, and Track Count.
+pub fn view_playlist_card<'a>(
+    playlist: &'a api::Playlist,
+    cover_handle: Option<&'a iced::widget::image::Handle>,
+    is_hovered: bool,
+    card_width: f32,
+    cover_size: f32,
+) -> Element<'a, Message> {
+    let base_cover: Element<'a, Message> = if let Some(handle) = cover_handle {
+        let img = image(handle.clone())
+            .width(Length::Fixed(cover_size))
+            .height(Length::Fixed(cover_size))
+            .content_fit(iced::ContentFit::Cover);
+        container(img)
+            .width(Length::Fixed(cover_size))
+            .height(Length::Fixed(cover_size))
+            .style(theme::cover_placeholder)
+            .into()
+    } else {
+        container(icons::icon(
+            icons::ICON_PLAYLIST,
+            cover_size * 0.35,
+            theme::COLOR_TEXT_MUTED,
+        ))
+        .width(Length::Fixed(cover_size))
+        .height(Length::Fixed(cover_size))
+        .center_x(Length::Fixed(cover_size))
+        .center_y(Length::Fixed(cover_size))
+        .style(theme::cover_placeholder)
+        .into()
+    };
+
+    let cover_element: Element<'a, Message> = if is_hovered {
+        let play_btn = with_pointer(
+            button(
+                container(icons::icon(icons::ICON_PLAY, 16.0, iced::Color::BLACK))
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill),
+            )
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(36.0))
+            .padding(0)
+            .on_press(Message::PlayPlaylist(playlist.clone()))
+            .style(theme::card_quick_play_button),
+        );
+
+        let play_overlay = container(
+            row![
+                horizontal_space(),
+                column![vertical_space(), play_btn].align_x(Alignment::End),
+            ]
+            .width(Length::Fixed(cover_size))
+            .height(Length::Fixed(cover_size))
+            .padding(8),
+        )
+        .width(Length::Fixed(cover_size))
+        .height(Length::Fixed(cover_size));
+
+        stack![base_cover, play_overlay].into()
+    } else {
+        base_cover
+    };
+
+    let title_max_w = (card_width - 20.0).max(40.0);
+    let display_title = theme::truncate_text(&playlist.title, title_max_w, 13.0);
+    let display_creator = theme::truncate_text(playlist.creator_name(), title_max_w, 11.0);
+    let track_count_str = format!("{} tracks", playlist.number_of_tracks.unwrap_or(0));
+
+    let card_content = column![
+        cover_element,
+        vertical_space().height(8),
+        container(
+            text(display_title)
+                .size(13)
+                .font(theme::FONT_MONO)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .color(theme::COLOR_TEXT_PRIMARY)
+        )
+        .height(Length::Fixed(18.0))
+        .center_y(Length::Fixed(18.0))
+        .clip(true)
+        .width(Length::Fill),
+        container(
+            text(display_creator)
+                .size(11)
+                .font(theme::FONT_MONO)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .color(theme::COLOR_TEXT_SECONDARY)
+        )
+        .height(Length::Fixed(16.0))
+        .clip(true)
+        .width(Length::Fill),
+        container(
+            text(track_count_str)
+                .size(11)
+                .font(theme::FONT_MONO)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .color(theme::COLOR_TEXT_MUTED)
+        )
+        .height(Length::Fixed(16.0))
+        .clip(true)
+        .width(Length::Fill),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+
+    let card_height = cover_size + COLLECTION_ALBUM_CARD_EXTRA_HEIGHT;
+
+    let card_btn = with_pointer(
+        button(card_content)
+            .width(Length::Fixed(card_width))
+            .height(Length::Fixed(card_height))
+            .padding(10)
+            .on_press(Message::SelectPlaylist(playlist.clone()))
+            .style(theme::album_card_button),
+    );
+
+    let uuid_clone = playlist.uuid.clone();
+    iced::widget::mouse_area(card_btn)
+        .on_enter(Message::PlaylistCardHovered(Some(uuid_clone)))
+        .on_exit(Message::PlaylistCardHovered(None))
+        .into()
+}
+
+/// Card component for a Folder.
+/// Displays: Folder Icon, Folder Name, and Count of Included Playlists.
+pub fn view_folder_card<'a>(
+    folder: &'a api::Folder,
+    card_width: f32,
+    cover_size: f32,
+) -> Element<'a, Message> {
+    let folder_cover = container(icons::icon(
+        icons::ICON_FOLDER,
+        cover_size * 0.38,
+        theme::COLOR_ACCENT_TEAL,
+    ))
+    .width(Length::Fixed(cover_size))
+    .height(Length::Fixed(cover_size))
+    .center_x(Length::Fixed(cover_size))
+    .center_y(Length::Fixed(cover_size))
+    .style(theme::cover_placeholder);
+
+    let title_max_w = (card_width - 20.0).max(40.0);
+    let display_title = theme::truncate_text(&folder.name, title_max_w, 13.0);
+    let count = folder.total_number_of_items;
+    let count_str = format!("{count} playlist{}", if count == 1 { "" } else { "s" });
+
+    let card_content = column![
+        folder_cover,
+        vertical_space().height(8),
+        container(
+            text(display_title)
+                .size(13)
+                .font(theme::FONT_MONO)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .color(theme::COLOR_TEXT_PRIMARY)
+        )
+        .height(Length::Fixed(18.0))
+        .center_y(Length::Fixed(18.0))
+        .clip(true)
+        .width(Length::Fill),
+        container(
+            text(count_str)
+                .size(11)
+                .font(theme::FONT_MONO)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .color(theme::COLOR_TEXT_MUTED)
+        )
+        .height(Length::Fixed(16.0))
+        .clip(true)
+        .width(Length::Fill),
+        container(horizontal_space())
+            .height(Length::Fixed(16.0))
+            .width(Length::Fill),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+
+    let card_height = cover_size + COLLECTION_ALBUM_CARD_EXTRA_HEIGHT;
+
+    with_pointer(
+        button(card_content)
+            .width(Length::Fixed(card_width))
+            .height(Length::Fixed(card_height))
+            .padding(10)
+            .on_press(Message::SelectFolder(folder.clone()))
+            .style(theme::album_card_button),
+    )
+}

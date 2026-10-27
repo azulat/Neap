@@ -1034,6 +1034,13 @@ pub fn transparent_backdrop_button(_theme: &iced::Theme, _status: button::Status
     }
 }
 
+pub fn modal_dim_backdrop(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.6))),
+        ..Default::default()
+    }
+}
+
 pub fn clear_search_button(_theme: &iced::Theme, status: button::Status) -> button::Style {
     let color = match status {
         button::Status::Hovered => COLOR_TEXT_PRIMARY,
@@ -1044,6 +1051,28 @@ pub fn clear_search_button(_theme: &iced::Theme, status: button::Status) -> butt
         text_color: color,
         border: Border::default(),
         shadow: iced::Shadow::default(),
+    }
+}
+
+pub fn card_quick_play_button(_theme: &iced::Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => Color::from_rgb(0.0, 0.85, 0.73),
+        button::Status::Pressed => Color::from_rgb(0.0, 0.65, 0.55),
+        _ => COLOR_ACCENT_TEAL,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Color::BLACK,
+        border: Border {
+            color: Color::BLACK,
+            width: 1.0,
+            radius: 2.0.into(),
+        },
+        shadow: iced::Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.8),
+            offset: iced::Vector::new(0.0, 2.0),
+            blur_radius: 6.0,
+        },
     }
 }
 

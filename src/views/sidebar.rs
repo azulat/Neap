@@ -89,11 +89,11 @@ pub fn view_sidebar<'a>(auth_state: &'a AuthState, current_tab: NavTab) -> Eleme
             true,
         ),
         nav_item(
-            icons::ICON_TAG,
+            icons::ICON_BOOKMARK,
             "Save for Later",
             NavTab::SaveForLater,
             current_tab,
-            true,
+            false,
         ),
     ]
     .spacing(4);

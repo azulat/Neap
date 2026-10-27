@@ -7,7 +7,7 @@ use crate::message::Message;
 use crate::pointer::with_pointer;
 use crate::state::{CatalogState, CollectionTab};
 use crate::theme;
-use crate::views::{albums, artists, favorites};
+use crate::views::{albums, artists, favorites, playlists};
 
 pub fn collection_tab_item<'a>(
     tab: CollectionTab,
@@ -118,6 +118,7 @@ pub fn view_collection<'a>(
         CollectionTab::Tracks => favorites::view_tracks_table(catalog, current_track_id),
         CollectionTab::Albums => albums::view_album_grid(catalog),
         CollectionTab::Artists => artists::view_artist_grid(catalog),
+        CollectionTab::Playlists => playlists::view_playlist_grid(catalog),
         _ => column![].into(),
     };
 

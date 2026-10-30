@@ -2,7 +2,7 @@
 
 use api::{format_duration_secs, Folder, Playlist, PlaylistItem, Track};
 use iced::widget::{
-    button, column, container, horizontal_space, image, row, scrollable, stack, text, text_input,
+    button, column, container, horizontal_space, image, row, scrollable, text, text_input,
     vertical_space,
 };
 use iced::{Alignment, Element, Length, Padding};
@@ -156,8 +156,9 @@ pub fn view_playlist_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message>
                     }
                     PlaylistItem::Playlist(playlist) => {
                         let cover_handle = catalog.playlist_covers.get(&playlist.uuid);
-                        let is_hovered =
-                            catalog.hovered_playlist_id.as_deref() == Some(playlist.uuid.as_str());
+                        let is_hovered = !catalog.has_active_overlay()
+                            && catalog.hovered_playlist_id.as_deref()
+                                == Some(playlist.uuid.as_str());
                         let card_btn = cards::view_playlist_card(
                             playlist,
                             cover_handle,
@@ -222,48 +223,31 @@ pub fn view_playlist_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message>
         .width(Length::Fill)
         .height(Length::Fill);
 
-    let mut layers: Vec<Element<'a, Message>> = vec![main_view.into()];
+    let mut current_view: Element<'a, Message> = main_view.into();
 
     if catalog.is_playlist_sort_menu_open {
-        let (col, dir) = catalog.playlists_sort;
-        let sort_layer = dropdown::view_sort_menu_layer(
-            col,
-            dir,
+        current_view = dropdown::view_sort_menu_layer(
+            current_view,
+            catalog.playlists_sort,
             &PlaylistSortColumn::OPTIONS,
             398.0,
             38.0,
             Message::ClosePlaylistSortMenu,
             Message::SelectPlaylistSort,
         );
-        layers.push(sort_layer);
     }
 
     if catalog.is_new_menu_open {
-        let new_layer = dropdown::view_new_menu_layer(
+        current_view = dropdown::view_new_menu_layer(
+            current_view,
             38.0,
             Message::CloseNewMenu,
             Message::PromptCreatePlaylist,
             Message::PromptCreateFolder,
         );
-        layers.push(new_layer);
     }
 
-    if catalog.is_create_playlist_modal_open {
-        layers.push(view_create_playlist_modal(catalog));
-    }
-
-    if catalog.is_create_folder_modal_open {
-        layers.push(view_create_folder_modal(catalog));
-    }
-
-    if layers.len() == 1 {
-        layers.pop().unwrap()
-    } else {
-        stack(layers)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    }
+    current_view
 }
 
 /// Dedicated view for a selected folder, showing contained playlists in card format.
@@ -345,8 +329,9 @@ pub fn view_folder_detail<'a>(
                     }
                     PlaylistItem::Playlist(playlist) => {
                         let cover_handle = catalog.playlist_covers.get(&playlist.uuid);
-                        let is_hovered =
-                            catalog.hovered_playlist_id.as_deref() == Some(playlist.uuid.as_str());
+                        let is_hovered = !catalog.has_active_overlay()
+                            && catalog.hovered_playlist_id.as_deref()
+                                == Some(playlist.uuid.as_str());
                         let card_btn = cards::view_playlist_card(
                             playlist,
                             cover_handle,
@@ -608,8 +593,16 @@ pub fn view_playlist_detail<'a>(
     } else {
         for (idx, track) in tracks.iter().enumerate() {
             let is_current = current_track_id == Some(track.id);
-            let row_btn =
-                view_playlist_track_row(idx + 1, track, is_current, title_w, artist_w, album_w);
+            let is_menu_open = catalog.is_track_context_menu_open(track.id);
+            let row_btn = view_playlist_track_row(
+                idx + 1,
+                track,
+                is_current,
+                is_menu_open,
+                title_w,
+                artist_w,
+                album_w,
+            );
             tracks_col = tracks_col.push(row_btn);
         }
     }
@@ -703,6 +696,7 @@ fn view_playlist_track_row<'a>(
     track_num: usize,
     track: &'a Track,
     is_current: bool,
+    is_menu_open: bool,
     title_w: f32,
     artist_w: f32,
     album_w: f32,
@@ -771,73 +765,26 @@ fn view_playlist_track_row<'a>(
     .align_y(Alignment::Center);
 
     let track_clone = track.clone();
-    with_pointer(
-        button(
-            container(row_content)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_y(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fixed(38.0))
-        .padding(0)
-        .on_press(Message::PlayTrack(track_clone))
-        .style(theme::track_row_button(is_current)),
-    )
-}
-
-/// Helper to construct a transparent dismiss button covering available space.
-fn view_dismiss_area<'a>(on_close: Message) -> Element<'a, Message> {
-    button(
-        container(horizontal_space())
+    let row_btn = button(
+        container(row_content)
             .width(Length::Fill)
-            .height(Length::Fill),
+            .height(Length::Fill)
+            .center_y(Length::Fill),
     )
     .width(Length::Fill)
-    .height(Length::Fill)
+    .height(Length::Fixed(38.0))
     .padding(0)
-    .on_press(on_close)
-    .style(theme::transparent_backdrop_button)
-    .into()
-}
+    .on_press(Message::PlayTrack(track_clone.clone()))
+    .style(theme::track_row_button(is_current, is_menu_open));
 
-/// Wrap a modal dialog box with dismiss-on-outside-click geometry and dimmed backdrop.
-///
-/// Clicking anywhere outside `modal_box` triggers `on_close`, while clicking inside
-/// `modal_box` (inputs, labels, padding, or empty space) will never dismiss the modal.
-fn view_modal_overlay<'a>(
-    modal_box: Element<'a, Message>,
-    modal_width: f32,
-    on_close: Message,
-) -> Element<'a, Message> {
-    let dim_backdrop = container(horizontal_space())
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::modal_dim_backdrop);
-
-    let top_dismiss = view_dismiss_area(on_close.clone());
-    let bottom_dismiss = view_dismiss_area(on_close.clone());
-    let left_dismiss = view_dismiss_area(on_close.clone());
-    let right_dismiss = view_dismiss_area(on_close);
-
-    let center_col = column![top_dismiss, modal_box, bottom_dismiss]
-        .width(Length::Fixed(modal_width))
-        .height(Length::Fill)
-        .spacing(0);
-
-    let modal_interactive_layer = row![left_dismiss, center_col, right_dismiss]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .spacing(0);
-
-    stack![dim_backdrop, modal_interactive_layer].into()
+    crate::views::context_menu::track_context_menu_area(with_pointer(row_btn), track_clone)
 }
 
 /// Modal dialog for creating a new playlist.
-fn view_create_playlist_modal<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
+pub fn view_create_playlist_modal<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
     let modal_header = row![
         icons::icon(icons::ICON_PLAYLIST_ADD, 16.0, theme::COLOR_ACCENT_TEAL),
-        text("NEW PLAYLIST")
+        text("New Playlist")
             .size(13)
             .font(theme::FONT_MONO)
             .color(theme::COLOR_TEXT_PRIMARY),
@@ -846,7 +793,7 @@ fn view_create_playlist_modal<'a>(catalog: &'a CatalogState) -> Element<'a, Mess
     .align_y(Alignment::Center);
 
     let title_input = column![
-        text("TITLE")
+        text("Title")
             .size(10)
             .font(theme::FONT_MONO)
             .color(theme::COLOR_TEXT_MUTED),
@@ -860,7 +807,7 @@ fn view_create_playlist_modal<'a>(catalog: &'a CatalogState) -> Element<'a, Mess
     .spacing(4);
 
     let desc_input = column![
-        text("DESCRIPTION (OPTIONAL)")
+        text("Description (optional)")
             .size(10)
             .font(theme::FONT_MONO)
             .color(theme::COLOR_TEXT_MUTED),
@@ -926,14 +873,14 @@ fn view_create_playlist_modal<'a>(catalog: &'a CatalogState) -> Element<'a, Mess
     .padding(20)
     .style(theme::sort_menu_container);
 
-    view_modal_overlay(modal_box.into(), 400.0, Message::CloseCreateModal)
+    modal_box.into()
 }
 
 /// Modal dialog for creating a new folder.
-fn view_create_folder_modal<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
+pub fn view_create_folder_modal<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
     let modal_header = row![
         icons::icon(icons::ICON_FOLDER_ADD, 16.0, theme::COLOR_ACCENT_TEAL),
-        text("NEW FOLDER")
+        text("New Folder")
             .size(13)
             .font(theme::FONT_MONO)
             .color(theme::COLOR_TEXT_PRIMARY),
@@ -942,7 +889,7 @@ fn view_create_folder_modal<'a>(catalog: &'a CatalogState) -> Element<'a, Messag
     .align_y(Alignment::Center);
 
     let name_input = column![
-        text("FOLDER NAME")
+        text("Folder name")
             .size(10)
             .font(theme::FONT_MONO)
             .color(theme::COLOR_TEXT_MUTED),
@@ -1004,5 +951,5 @@ fn view_create_folder_modal<'a>(catalog: &'a CatalogState) -> Element<'a, Messag
     .padding(20)
     .style(theme::sort_menu_container);
 
-    view_modal_overlay(modal_box.into(), 360.0, Message::CloseCreateModal)
+    modal_box.into()
 }

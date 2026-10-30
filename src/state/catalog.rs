@@ -5,6 +5,8 @@ use api::{
     PlaylistItem, Track,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 pub const PAGE_SIZE: u32 = 30;
 pub const MAX_CACHED_COVERS: usize = 30;
@@ -144,6 +146,12 @@ impl std::fmt::Display for PlaylistSortColumn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.label())
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct TrackContextMenuState {
+    pub track: Track,
+    pub position: iced::Point,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -525,6 +533,9 @@ pub struct CatalogState {
     pub in_flight_covers: HashSet<u64>,
     pub albums_scroll_y: f32,
     pub albums_viewport_height: f32,
+    pub albums_scroll_generation: u64,
+    pub albums_fetch_generation: Arc<AtomicU64>,
+    pub visible_album_ids: HashSet<u64>,
     pub selected_album: Option<Album>,
     pub album_tracks: Vec<Track>,
     pub is_loading_album_tracks: bool,
@@ -539,6 +550,9 @@ pub struct CatalogState {
     pub in_flight_artist_covers: HashSet<u64>,
     pub artists_scroll_y: f32,
     pub artists_viewport_height: f32,
+    pub artists_scroll_generation: u64,
+    pub artists_fetch_generation: Arc<AtomicU64>,
+    pub visible_artist_ids: HashSet<u64>,
     pub selected_artist: Option<Artist>,
     pub artist_bio: Option<String>,
     pub artist_top_tracks: Vec<Track>,
@@ -574,6 +588,9 @@ pub struct CatalogState {
     pub in_flight_playlist_covers: HashSet<String>,
     pub playlists_scroll_y: f32,
     pub playlists_viewport_height: f32,
+    pub playlists_scroll_generation: u64,
+    pub playlists_fetch_generation: Arc<AtomicU64>,
+    pub visible_playlist_uuids: HashSet<String>,
     pub hovered_playlist_id: Option<String>,
     pub playlist_search_query: String,
     pub selected_playlist: Option<Playlist>,
@@ -589,6 +606,7 @@ pub struct CatalogState {
     pub new_playlist_title: String,
     pub new_playlist_description: String,
     pub new_folder_name: String,
+    pub track_context_menu: Option<TrackContextMenuState>,
     pub window_width: f32,
     pub error_message: Option<String>,
     pub history: NavigationHistory,
@@ -642,6 +660,9 @@ impl Default for CatalogState {
             in_flight_playlist_covers: HashSet::new(),
             playlists_scroll_y: 0.0,
             playlists_viewport_height: 800.0,
+            playlists_scroll_generation: 0,
+            playlists_fetch_generation: Arc::new(AtomicU64::new(0)),
+            visible_playlist_uuids: HashSet::new(),
             hovered_playlist_id: None,
             playlist_search_query: String::new(),
             selected_playlist: None,
@@ -661,6 +682,9 @@ impl Default for CatalogState {
             in_flight_covers: HashSet::new(),
             albums_scroll_y: 0.0,
             albums_viewport_height: 800.0,
+            albums_scroll_generation: 0,
+            albums_fetch_generation: Arc::new(AtomicU64::new(0)),
+            visible_album_ids: HashSet::new(),
             selected_album: None,
             album_tracks: Vec::new(),
             is_loading_album_tracks: false,
@@ -675,6 +699,9 @@ impl Default for CatalogState {
             in_flight_artist_covers: HashSet::new(),
             artists_scroll_y: 0.0,
             artists_viewport_height: 800.0,
+            artists_scroll_generation: 0,
+            artists_fetch_generation: Arc::new(AtomicU64::new(0)),
+            visible_artist_ids: HashSet::new(),
             selected_artist: None,
             artist_bio: None,
             artist_top_tracks: Vec::new(),
@@ -687,6 +714,7 @@ impl Default for CatalogState {
             window_width: 1280.0,
             error_message: None,
             history: NavigationHistory::new(),
+            track_context_menu: None,
         }
     }
 }
@@ -1125,11 +1153,41 @@ impl CatalogState {
     }
 
     pub fn toggle_album_sort_menu(&mut self) {
+        self.hovered_playlist_id = None;
         self.is_album_sort_menu_open = !self.is_album_sort_menu_open;
     }
 
     pub fn close_album_sort_menu(&mut self) {
         self.is_album_sort_menu_open = false;
+    }
+
+    pub fn has_active_overlay(&self) -> bool {
+        self.is_create_playlist_modal_open
+            || self.is_create_folder_modal_open
+            || self.is_new_menu_open
+            || self.is_playlist_sort_menu_open
+            || self.is_album_sort_menu_open
+            || self.track_context_menu.is_some()
+    }
+
+    pub fn open_track_context_menu(&mut self, track: Track, position: iced::Point) {
+        self.close_album_sort_menu();
+        self.close_playlist_sort_menu();
+        self.close_new_menu();
+        self.track_context_menu = Some(TrackContextMenuState { track, position });
+    }
+
+    pub fn close_track_context_menu(&mut self) {
+        self.track_context_menu = None;
+    }
+
+    /// Returns whether the track context menu is currently open for the given track ID.
+    #[inline]
+    pub fn is_track_context_menu_open(&self, track_id: u64) -> bool {
+        match self.track_context_menu {
+            Some(ref menu) => menu.track.id == track_id,
+            None => false,
+        }
     }
 
     pub fn append_albums(&mut self, page: PaginatedPage<Album>) {
@@ -1231,6 +1289,8 @@ impl CatalogState {
         drop(filtered);
 
         let visible_ids: HashSet<u64> = visible_items.iter().map(|(id, _)| *id).collect();
+        self.visible_album_ids = visible_ids.clone();
+        self.albums_fetch_generation.fetch_add(1, Ordering::SeqCst);
 
         // 1. Evict off-screen covers to keep memory bounded (single atlas layer budget)
         let selected_id = self.selected_album.as_ref().map(|a| a.id);
@@ -1376,6 +1436,8 @@ impl CatalogState {
         drop(filtered);
 
         let visible_ids: HashSet<u64> = visible_items.iter().map(|(id, _)| *id).collect();
+        self.visible_artist_ids = visible_ids.clone();
+        self.artists_fetch_generation.fetch_add(1, Ordering::SeqCst);
         let selected_id = self.selected_artist.as_ref().map(|a| a.id);
 
         self.artist_covers
@@ -1640,6 +1702,7 @@ impl CatalogState {
     }
 
     pub fn toggle_playlist_sort_menu(&mut self) {
+        self.hovered_playlist_id = None;
         self.is_playlist_sort_menu_open = !self.is_playlist_sort_menu_open;
     }
 
@@ -1648,6 +1711,7 @@ impl CatalogState {
     }
 
     pub fn toggle_new_menu(&mut self) {
+        self.hovered_playlist_id = None;
         self.is_new_menu_open = !self.is_new_menu_open;
     }
 
@@ -1838,6 +1902,7 @@ impl CatalogState {
     }
 
     pub fn prompt_create_playlist(&mut self) {
+        self.hovered_playlist_id = None;
         self.is_new_menu_open = false;
         self.is_create_playlist_modal_open = true;
         self.is_create_folder_modal_open = false;
@@ -1846,6 +1911,7 @@ impl CatalogState {
     }
 
     pub fn prompt_create_folder(&mut self) {
+        self.hovered_playlist_id = None;
         self.is_new_menu_open = false;
         self.is_create_folder_modal_open = true;
         self.is_create_playlist_modal_open = false;
@@ -1905,6 +1971,9 @@ impl CatalogState {
         };
 
         let visible_ids: HashSet<String> = visible_items.iter().map(|(id, _)| id.clone()).collect();
+        self.visible_playlist_uuids = visible_ids.clone();
+        self.playlists_fetch_generation
+            .fetch_add(1, Ordering::SeqCst);
         let selected_uuid = self.selected_playlist.as_ref().map(|p| p.uuid.clone());
         self.playlist_covers
             .retain(|id, _| visible_ids.contains(id) || selected_uuid.as_ref() == Some(id));
@@ -2331,6 +2400,8 @@ mod tests {
         assert!(!missing.is_empty());
         // Should request top albums
         assert!(missing.iter().any(|(id, _)| *id == 1));
+        assert_eq!(state.albums_fetch_generation.load(Ordering::SeqCst), 1);
+        assert!(state.visible_album_ids.contains(&1));
 
         // Simulate loaded handles for visible items
         for (id, _) in &missing {
@@ -2345,6 +2416,8 @@ mod tests {
         state.albums_scroll_y = 4000.0;
         let missing_lower = state.sync_visible_album_covers();
         assert!(!missing_lower.is_empty());
+        assert_eq!(state.albums_fetch_generation.load(Ordering::SeqCst), 2);
+        assert!(!state.visible_album_ids.contains(&1));
 
         // Crucial test: album 1 (top of page) must have been evicted from album_covers!
         assert!(!state.album_covers.contains_key(&1));
@@ -2355,6 +2428,8 @@ mod tests {
         let missing_top_again = state.sync_visible_album_covers();
         // Album 1 must be requested again
         assert!(missing_top_again.iter().any(|(id, _)| *id == 1));
+        assert_eq!(state.albums_fetch_generation.load(Ordering::SeqCst), 3);
+        assert!(state.visible_album_ids.contains(&1));
     }
 
     #[test]
@@ -3640,5 +3715,84 @@ mod tests {
         let displayed = state.display_playlists();
         assert_eq!(displayed.len(), 1);
         assert_eq!(displayed[0].title(), "Alpha");
+    }
+
+    #[test]
+    fn test_has_active_overlay_and_hover_reset() {
+        let mut state = CatalogState::new();
+        assert!(!state.has_active_overlay());
+
+        state.hovered_playlist_id = Some("test-uuid".into());
+        state.toggle_new_menu();
+        assert!(state.has_active_overlay());
+        assert_eq!(state.hovered_playlist_id, None);
+
+        state.close_new_menu();
+        assert!(!state.has_active_overlay());
+
+        state.hovered_playlist_id = Some("test-uuid".into());
+        state.prompt_create_playlist();
+        assert!(state.has_active_overlay());
+        assert_eq!(state.hovered_playlist_id, None);
+
+        state.close_create_modal();
+        assert!(!state.has_active_overlay());
+
+        state.hovered_playlist_id = Some("test-uuid".into());
+        state.prompt_create_folder();
+        assert!(state.has_active_overlay());
+        assert_eq!(state.hovered_playlist_id, None);
+
+        state.close_create_modal();
+        assert!(!state.has_active_overlay());
+
+        state.hovered_playlist_id = Some("test-uuid".into());
+        state.toggle_playlist_sort_menu();
+        assert!(state.has_active_overlay());
+        assert_eq!(state.hovered_playlist_id, None);
+
+        state.close_playlist_sort_menu();
+        assert!(!state.has_active_overlay());
+
+        state.hovered_playlist_id = Some("test-uuid".into());
+        state.toggle_album_sort_menu();
+        assert!(state.has_active_overlay());
+        assert_eq!(state.hovered_playlist_id, None);
+
+        state.close_album_sort_menu();
+        assert!(!state.has_active_overlay());
+    }
+
+    #[test]
+    fn test_track_context_menu_open_and_active_track() {
+        let mut state = CatalogState::new();
+        assert!(!state.is_track_context_menu_open(42));
+        assert!(!state.has_active_overlay());
+
+        let track = Track {
+            id: 42,
+            title: "Test Track".into(),
+            duration: 180,
+            artist: None,
+            artists: vec![],
+            album: None,
+            track_number: Some(1),
+            volume_number: Some(1),
+            audio_quality: None,
+            media_metadata: None,
+            audio_modes: vec![],
+            explicit: false,
+            replay_gain: None,
+            date_added: None,
+        };
+
+        state.open_track_context_menu(track, iced::Point::new(100.0, 200.0));
+        assert!(state.has_active_overlay());
+        assert!(state.is_track_context_menu_open(42));
+        assert!(!state.is_track_context_menu_open(999));
+
+        state.close_track_context_menu();
+        assert!(!state.has_active_overlay());
+        assert!(!state.is_track_context_menu_open(42));
     }
 }

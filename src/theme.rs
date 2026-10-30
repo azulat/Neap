@@ -537,13 +537,16 @@ pub fn nav_button(is_active: bool) -> impl Fn(&iced::Theme, button::Status) -> b
     }
 }
 
-/// Track row button style (sharp rectangle, full width, hover highlight).
+/// Track row button style (sharp rectangle, full width, hover highlight, persistent context menu selection).
 pub fn track_row_button(
     is_playing: bool,
+    is_selected: bool,
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     move |_theme, status| match status {
         button::Status::Disabled => button::Style {
-            background: if is_playing {
+            background: if is_selected {
+                Some(Background::Color(dim_color(COLOR_SURFACE_HOVER, 0.35)))
+            } else if is_playing {
                 Some(Background::Color(dim_color(COLOR_SURFACE_PANEL, 0.35)))
             } else {
                 None
@@ -554,7 +557,11 @@ pub fn track_row_button(
                 dim_color(COLOR_TEXT_PRIMARY, 0.35)
             },
             border: Border {
-                color: Color::TRANSPARENT,
+                color: if is_selected {
+                    dim_color(COLOR_BORDER_SUBTLE, 0.35)
+                } else {
+                    Color::TRANSPARENT
+                },
                 width: 1.0,
                 radius: 0.0.into(),
             },
@@ -589,7 +596,9 @@ pub fn track_row_button(
             ..Default::default()
         },
         _ => button::Style {
-            background: if is_playing {
+            background: if is_selected {
+                Some(Background::Color(COLOR_SURFACE_HOVER))
+            } else if is_playing {
                 Some(Background::Color(COLOR_SURFACE_PANEL))
             } else {
                 None
@@ -600,7 +609,11 @@ pub fn track_row_button(
                 COLOR_TEXT_PRIMARY
             },
             border: Border {
-                color: Color::TRANSPARENT,
+                color: if is_selected {
+                    COLOR_BORDER_SUBTLE
+                } else {
+                    Color::TRANSPARENT
+                },
                 width: 1.0,
                 radius: 0.0.into(),
             },
@@ -864,6 +877,38 @@ pub fn technical_slider(_theme: &iced::Theme, status: slider::Status) -> slider:
     }
 }
 
+/// Precision technical volume slider in muted state (neutral gray rail instead of Studio Teal).
+pub fn technical_slider_muted(_theme: &iced::Theme, status: slider::Status) -> slider::Style {
+    let handle_color = match status {
+        slider::Status::Hovered | slider::Status::Dragged => COLOR_TEXT_PRIMARY,
+        _ => COLOR_TEXT_SECONDARY,
+    };
+
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (
+                Background::Color(COLOR_TEXT_SECONDARY),
+                Background::Color(COLOR_BORDER_MEDIUM),
+            ),
+            width: 4.0,
+            border: Border {
+                radius: 0.0.into(),
+                width: 0.0,
+                color: Color::TRANSPARENT,
+            },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Rectangle {
+                width: 6,
+                border_radius: 0.0.into(),
+            },
+            background: Background::Color(handle_color),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        },
+    }
+}
+
 // --- Scrollbar Styles ---
 
 /// Returns a slick, technical scrollbar configuration with a 2px hairline rail
@@ -1025,6 +1070,48 @@ pub fn sort_menu_item_button(
     }
 }
 
+pub fn context_menu_item_button(
+    is_enabled: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        if !is_enabled {
+            return button::Style {
+                background: Some(Background::Color(Color::TRANSPARENT)),
+                text_color: COLOR_TEXT_DISABLED,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: 0.0.into(),
+                },
+                shadow: iced::Shadow::default(),
+            };
+        }
+
+        let bg = match status {
+            button::Status::Hovered => Color::from_rgb(0.12, 0.12, 0.12),
+            button::Status::Pressed => Color::from_rgb(0.09, 0.09, 0.09),
+            _ => Color::TRANSPARENT,
+        };
+
+        let text_color = match status {
+            button::Status::Hovered => Color::WHITE,
+            button::Status::Pressed => Color::WHITE,
+            _ => COLOR_TEXT_PRIMARY,
+        };
+
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 0.0.into(),
+            },
+            shadow: iced::Shadow::default(),
+        }
+    }
+}
+
 pub fn transparent_backdrop_button(_theme: &iced::Theme, _status: button::Status) -> button::Style {
     button::Style {
         background: Some(Background::Color(Color::TRANSPARENT)),
@@ -1038,6 +1125,15 @@ pub fn modal_dim_backdrop(_theme: &iced::Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.6))),
         ..Default::default()
+    }
+}
+
+pub fn modal_dim_backdrop_button(_theme: &iced::Theme, _status: button::Status) -> button::Style {
+    button::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.6))),
+        text_color: Color::TRANSPARENT,
+        border: Border::default(),
+        shadow: iced::Shadow::default(),
     }
 }
 

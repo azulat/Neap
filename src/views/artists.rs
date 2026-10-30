@@ -437,6 +437,7 @@ pub fn view_artist_detail<'a>(
 
             for (idx, track) in tracks_to_show.iter().enumerate() {
                 let is_current = current_track_id == Some(track.id);
+                let is_menu_open = catalog.is_track_context_menu_open(track.id);
                 let dur_str = format_duration_secs(track.duration);
                 let display_title = theme::truncate_text(&track.title, title_w, 12.0);
                 let display_album = theme::truncate_text(track.album_title(), album_w, 11.0);
@@ -561,9 +562,13 @@ pub fn view_artist_detail<'a>(
                     left: 12.0,
                 })
                 .on_press(Message::PlayTrack(track.clone()))
-                .style(theme::track_row_button(is_current));
+                .style(theme::track_row_button(is_current, is_menu_open));
 
-                tracks_col = tracks_col.push(with_pointer(row_btn));
+                let row_element = crate::views::context_menu::track_context_menu_area(
+                    with_pointer(row_btn),
+                    track.clone(),
+                );
+                tracks_col = tracks_col.push(row_element);
             }
 
             if total_top_tracks > 5 {

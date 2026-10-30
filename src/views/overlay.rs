@@ -1,0 +1,396 @@
+//! Unified overlay layer host for modals, dropdowns, and context menus.
+//!
+//! Provides strict Z-layer isolation, masking `mouse::Cursor::Unavailable` to background layers
+//! during render and event passes to eliminate hover bleed, while ensuring precise cursor
+//! ergonomics (`Pointer` exclusively on buttons, `Text` on inputs, `Idle` on backdrops/padding).
+
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::mouse;
+use iced::advanced::renderer;
+use iced::advanced::widget::{Tree, Widget};
+use iced::advanced::{Clipboard, Shell};
+use iced::{Color, Element, Event, Length, Point, Rectangle, Size, Vector};
+
+/// Placement strategy for floating overlay content.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OverlayPlacement {
+    /// Centers the overlay content within the base layer viewport (used for modals).
+    Center,
+    /// Positions the overlay content at an absolute cursor point, clamped within viewport bounds
+    /// (used for right-click context menus).
+    AtPoint(Point),
+    /// Positions the overlay content at fixed offsets from the top-left (used for anchored dropdowns).
+    TopLeft { left: f32, top: f32 },
+    /// Positions the overlay content at fixed offsets from the top-right (used for toolbar dropdowns).
+    TopRight { top: f32, right: f32 },
+}
+
+/// A layer host widget that displays a floating overlay on top of a base element.
+///
+/// Ensures complete isolation between the layers:
+/// - Base layer is drawn with `mouse::Cursor::Unavailable`, preventing any background hover state.
+/// - Background `MouseArea` widgets receive `Cursor::Unavailable` on mouse move, clearing hover states.
+/// - Unhandled clicks and mouse movements outside the overlay content are captured, with clicks/Esc emitting `on_close`.
+/// - Backdrop and dialog padding always display `mouse::Interaction::Idle` (standard arrow cursor).
+pub struct OverlayHost<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer> {
+    base: Element<'a, Message, Theme, Renderer>,
+    overlay: Element<'a, Message, Theme, Renderer>,
+    placement: OverlayPlacement,
+    backdrop_color: Option<Color>,
+    on_close: Option<Message>,
+}
+
+impl<'a, Message, Theme, Renderer> OverlayHost<'a, Message, Theme, Renderer> {
+    /// Creates a new [`OverlayHost`].
+    pub fn new(
+        base: impl Into<Element<'a, Message, Theme, Renderer>>,
+        overlay: impl Into<Element<'a, Message, Theme, Renderer>>,
+        placement: OverlayPlacement,
+        backdrop_color: Option<Color>,
+        on_close: Option<Message>,
+    ) -> Self {
+        Self {
+            base: base.into(),
+            overlay: overlay.into(),
+            placement,
+            backdrop_color,
+            on_close,
+        }
+    }
+}
+
+impl<'a, Message, Theme, Renderer> Widget<Message, Theme, Renderer>
+    for OverlayHost<'a, Message, Theme, Renderer>
+where
+    Message: Clone + 'a,
+    Renderer: iced::advanced::Renderer,
+    Theme: 'a,
+{
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.base), Tree::new(&self.overlay)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&[&self.base, &self.overlay]);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.base.as_widget().size()
+    }
+
+    fn layout(
+        &self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let base_node = self
+            .base
+            .as_widget()
+            .layout(&mut tree.children[0], renderer, limits);
+        let base_size = base_node.size();
+
+        let overlay_limits = layout::Limits::new(Size::ZERO, base_size);
+        let overlay_node =
+            self.overlay
+                .as_widget()
+                .layout(&mut tree.children[1], renderer, &overlay_limits);
+        let overlay_size = overlay_node.size();
+
+        let (x, y) = match self.placement {
+            OverlayPlacement::Center => {
+                let x = (base_size.width - overlay_size.width).max(0.0) / 2.0;
+                let y = (base_size.height - overlay_size.height).max(0.0) / 2.0;
+                (x, y)
+            }
+            OverlayPlacement::AtPoint(pt) => {
+                let max_x = (base_size.width - overlay_size.width - 8.0).max(8.0);
+                let max_y = (base_size.height - overlay_size.height - 8.0).max(8.0);
+                let x = pt.x.clamp(8.0, max_x);
+                let y = pt.y.clamp(8.0, max_y);
+                (x, y)
+            }
+            OverlayPlacement::TopLeft { left, top } => {
+                let max_x = (base_size.width - overlay_size.width - 8.0).max(8.0);
+                let max_y = (base_size.height - overlay_size.height - 8.0).max(8.0);
+                let x = left.clamp(8.0, max_x);
+                let y = top.clamp(8.0, max_y);
+                (x, y)
+            }
+            OverlayPlacement::TopRight { top, right } => {
+                let x = (base_size.width - overlay_size.width - right).max(8.0);
+                let max_y = (base_size.height - overlay_size.height - 8.0).max(8.0);
+                let y = top.clamp(8.0, max_y);
+                (x, y)
+            }
+        };
+
+        let overlay_node = overlay_node.move_to(Point::new(x, y));
+
+        layout::Node::with_children(base_size, vec![base_node, overlay_node])
+    }
+
+    fn operate(
+        &self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        let mut layouts = layout.children();
+        let base_layout = layouts.next().unwrap();
+        let overlay_layout = layouts.next().unwrap();
+
+        self.base
+            .as_widget()
+            .operate(&mut tree.children[0], base_layout, renderer, operation);
+        self.overlay.as_widget().operate(
+            &mut tree.children[1],
+            overlay_layout,
+            renderer,
+            operation,
+        );
+    }
+
+    fn on_event(
+        &mut self,
+        tree: &mut Tree,
+        event: Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) -> iced::advanced::graphics::core::event::Status {
+        let mut layouts = layout.children();
+        let base_layout = layouts.next().unwrap();
+        let overlay_layout = layouts.next().unwrap();
+
+        // 1. Let base layer process CursorMoved with Cursor::Unavailable.
+        // This ensures any MouseArea in the base layer that had is_hovered = true
+        // transitions cleanly to is_hovered = false and emits on_exit!
+        if matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. })) {
+            let _ = self.base.as_widget_mut().on_event(
+                &mut tree.children[0],
+                event.clone(),
+                base_layout,
+                mouse::Cursor::Unavailable,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+
+        // 2. Escape key dismissal
+        if let Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            ..
+        }) = event
+        {
+            if let Some(ref on_close) = self.on_close {
+                shell.publish(on_close.clone());
+                return iced::advanced::graphics::core::event::Status::Captured;
+            }
+        }
+
+        // 3. Delegate to overlay child first
+        let status = self.overlay.as_widget_mut().on_event(
+            &mut tree.children[1],
+            event.clone(),
+            overlay_layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+
+        if status == iced::advanced::graphics::core::event::Status::Captured {
+            return iced::advanced::graphics::core::event::Status::Captured;
+        }
+
+        // 4. If event occurred inside the floating overlay content bounds,
+        // capture it (e.g., clicks on padding, labels, modal background)
+        // so it does NOT dismiss the overlay or fall through to base layer!
+        if cursor.is_over(overlay_layout.bounds()) {
+            return iced::advanced::graphics::core::event::Status::Captured;
+        }
+
+        // 5. Cursor is outside floating overlay content bounds (over the backdrop):
+        match event {
+            // Left click or Right click outside dismisses the overlay
+            Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Left | mouse::Button::Right,
+            )) => {
+                if let Some(ref on_close) = self.on_close {
+                    shell.publish(on_close.clone());
+                }
+                iced::advanced::graphics::core::event::Status::Captured
+            }
+            // Capture all other mouse events (CursorMoved, ButtonReleased, WheelScrolled)
+            // so they NEVER leak through to the background base layer!
+            Event::Mouse(_) => iced::advanced::graphics::core::event::Status::Captured,
+            // Allow window resize and non-handled system events to proceed
+            _ => iced::advanced::graphics::core::event::Status::Ignored,
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let mut layouts = layout.children();
+        let _base_layout = layouts.next().unwrap();
+        let overlay_layout = layouts.next().unwrap();
+
+        if cursor.is_over(overlay_layout.bounds()) {
+            let interaction = self.overlay.as_widget().mouse_interaction(
+                &tree.children[1],
+                overlay_layout,
+                cursor,
+                viewport,
+                renderer,
+            );
+            // If the child element reported a specific interaction (e.g. Pointer on button,
+            // Text on input), return it.
+            // If it returned None (padding, labels, dialog background), map to Idle (standard arrow).
+            if interaction == mouse::Interaction::None {
+                mouse::Interaction::Idle
+            } else {
+                interaction
+            }
+        } else {
+            // Outside the overlay content bounds (over the backdrop):
+            // Return Idle (standard arrow cursor), NOT Pointer!
+            mouse::Interaction::Idle
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let mut layouts = layout.children();
+        let base_layout = layouts.next().unwrap();
+        let overlay_layout = layouts.next().unwrap();
+
+        // 1. Draw base layer with UNAVAILABLE cursor!
+        // This guarantees that zero background buttons, track rows, sidebar items,
+        // or cards can render hover styles while the overlay is open.
+        self.base.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            base_layout,
+            mouse::Cursor::Unavailable,
+            viewport,
+        );
+
+        // 2. Draw overlay layer inside an elevated renderer layer
+        if let Some(clipped_viewport) = layout.bounds().intersection(viewport) {
+            renderer.with_layer(clipped_viewport, |renderer| {
+                // Draw backdrop quad if color specified
+                if let Some(backdrop_color) = self.backdrop_color {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: layout.bounds(),
+                            border: iced::border::Border::default(),
+                            shadow: iced::Shadow::default(),
+                        },
+                        backdrop_color,
+                    );
+                }
+
+                // Draw overlay content with the real cursor
+                self.overlay.as_widget().draw(
+                    &tree.children[1],
+                    renderer,
+                    theme,
+                    style,
+                    overlay_layout,
+                    cursor,
+                    &clipped_viewport,
+                );
+            });
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        translation: Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, Theme, Renderer>> {
+        let mut layouts = layout.children();
+        let _base_layout = layouts.next()?;
+        let overlay_layout = layouts.next()?;
+        self.overlay.as_widget_mut().overlay(
+            &mut tree.children[1],
+            overlay_layout,
+            renderer,
+            translation,
+        )
+    }
+}
+
+impl<'a, Message, Theme, Renderer> From<OverlayHost<'a, Message, Theme, Renderer>>
+    for Element<'a, Message, Theme, Renderer>
+where
+    Message: Clone + 'a,
+    Theme: 'a,
+    Renderer: iced::advanced::Renderer + 'a,
+{
+    fn from(host: OverlayHost<'a, Message, Theme, Renderer>) -> Self {
+        Element::new(host)
+    }
+}
+
+/// Helper to wrap a base view with a centered modal dialog and a dimmed backdrop.
+pub fn overlay_modal<
+    'a,
+    Message: Clone + 'a,
+    Theme: 'a,
+    Renderer: iced::advanced::Renderer + 'a,
+>(
+    base: impl Into<Element<'a, Message, Theme, Renderer>>,
+    modal: impl Into<Element<'a, Message, Theme, Renderer>>,
+    on_close: Message,
+) -> Element<'a, Message, Theme, Renderer> {
+    OverlayHost::new(
+        base,
+        modal,
+        OverlayPlacement::Center,
+        Some(Color::from_rgba(0.0, 0.0, 0.0, 0.6)),
+        Some(on_close),
+    )
+    .into()
+}
+
+/// Helper to wrap a base view with a floating dropdown/popover and a transparent click-intercepting backdrop.
+pub fn overlay_dropdown<
+    'a,
+    Message: Clone + 'a,
+    Theme: 'a,
+    Renderer: iced::advanced::Renderer + 'a,
+>(
+    base: impl Into<Element<'a, Message, Theme, Renderer>>,
+    menu: impl Into<Element<'a, Message, Theme, Renderer>>,
+    placement: OverlayPlacement,
+    on_close: Message,
+) -> Element<'a, Message, Theme, Renderer> {
+    OverlayHost::new(base, menu, placement, None, Some(on_close)).into()
+}

@@ -1,6 +1,7 @@
 //! Neap Application Coordinator (The Elm Architecture MVU).
 
 use iced::futures::SinkExt;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
@@ -241,7 +242,11 @@ impl Neap {
 
             // --- Navigation ---
             Message::SelectTab(tab) => {
+                self.catalog.close_track_context_menu();
                 self.catalog.close_album_sort_menu();
+                self.catalog.close_playlist_sort_menu();
+                self.catalog.close_new_menu();
+                self.catalog.close_create_modal();
                 let route = match tab {
                     NavTab::Collection | NavTab::SaveForLater => {
                         ViewRoute::Collection(self.catalog.collection_tab)
@@ -291,9 +296,11 @@ impl Neap {
                 Task::none()
             }
             Message::SelectCollectionTab(tab) => {
+                self.catalog.close_track_context_menu();
                 self.catalog.close_album_sort_menu();
                 self.catalog.close_playlist_sort_menu();
                 self.catalog.close_new_menu();
+                self.catalog.close_create_modal();
                 if !tab.is_enabled() {
                     return Task::none();
                 }
@@ -714,9 +721,18 @@ impl Neap {
                 self.catalog.albums_scroll_y = offset_y;
                 self.catalog.albums_viewport_height = viewport_h;
 
+                self.catalog.albums_scroll_generation =
+                    self.catalog.albums_scroll_generation.wrapping_add(1);
+                let current_gen = self.catalog.albums_scroll_generation;
+
                 let mut tasks = Vec::new();
-                let cover_task = self.sync_and_fetch_album_covers();
-                tasks.push(cover_task);
+                tasks.push(Task::perform(
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        current_gen
+                    },
+                    Message::AlbumsScrollDebounceTick,
+                ));
 
                 if content_h > viewport_h
                     && offset_y + viewport_h + 400.0 >= content_h
@@ -729,13 +745,25 @@ impl Neap {
 
                 Task::batch(tasks)
             }
+            Message::AlbumsScrollDebounceTick(gen) => {
+                if gen == self.catalog.albums_scroll_generation {
+                    self.sync_and_fetch_album_covers()
+                } else {
+                    Task::none()
+                }
+            }
             Message::AlbumCoverLoaded { album_id, decoded } => {
                 self.catalog.in_flight_covers.remove(&album_id);
                 if let Some((w, h, pixels)) = decoded {
-                    self.catalog.album_covers.insert(
-                        album_id,
-                        iced::widget::image::Handle::from_rgba(w, h, pixels),
-                    );
+                    let is_visible = self.catalog.visible_album_ids.contains(&album_id);
+                    let is_selected =
+                        self.catalog.selected_album.as_ref().map(|a| a.id) == Some(album_id);
+                    if is_visible || is_selected {
+                        self.catalog.album_covers.insert(
+                            album_id,
+                            iced::widget::image::Handle::from_rgba(w, h, pixels),
+                        );
+                    }
                 }
                 Task::none()
             }
@@ -1123,9 +1151,18 @@ impl Neap {
                 self.catalog.artists_scroll_y = offset_y;
                 self.catalog.artists_viewport_height = viewport_h;
 
+                self.catalog.artists_scroll_generation =
+                    self.catalog.artists_scroll_generation.wrapping_add(1);
+                let current_gen = self.catalog.artists_scroll_generation;
+
                 let mut tasks = Vec::new();
-                let cover_task = self.sync_and_fetch_artist_covers();
-                tasks.push(cover_task);
+                tasks.push(Task::perform(
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        current_gen
+                    },
+                    Message::ArtistsScrollDebounceTick,
+                ));
 
                 if content_h > viewport_h
                     && offset_y + viewport_h + 400.0 >= content_h
@@ -1138,13 +1175,25 @@ impl Neap {
 
                 Task::batch(tasks)
             }
+            Message::ArtistsScrollDebounceTick(gen) => {
+                if gen == self.catalog.artists_scroll_generation {
+                    self.sync_and_fetch_artist_covers()
+                } else {
+                    Task::none()
+                }
+            }
             Message::ArtistCoverLoaded { artist_id, decoded } => {
                 self.catalog.in_flight_artist_covers.remove(&artist_id);
                 if let Some((w, h, pixels)) = decoded {
-                    self.catalog.artist_covers.insert(
-                        artist_id,
-                        iced::widget::image::Handle::from_rgba(w, h, pixels),
-                    );
+                    let is_visible = self.catalog.visible_artist_ids.contains(&artist_id);
+                    let is_selected =
+                        self.catalog.selected_artist.as_ref().map(|a| a.id) == Some(artist_id);
+                    if is_visible || is_selected {
+                        self.catalog.artist_covers.insert(
+                            artist_id,
+                            iced::widget::image::Handle::from_rgba(w, h, pixels),
+                        );
+                    }
                 }
                 Task::none()
             }
@@ -1308,7 +1357,25 @@ impl Neap {
                 let viewport_h = viewport.bounds().height;
                 self.catalog.playlists_scroll_y = offset_y;
                 self.catalog.playlists_viewport_height = viewport_h;
-                self.sync_and_fetch_playlist_covers()
+
+                self.catalog.playlists_scroll_generation =
+                    self.catalog.playlists_scroll_generation.wrapping_add(1);
+                let current_gen = self.catalog.playlists_scroll_generation;
+
+                Task::perform(
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        current_gen
+                    },
+                    Message::PlaylistsScrollDebounceTick,
+                )
+            }
+            Message::PlaylistsScrollDebounceTick(gen) => {
+                if gen == self.catalog.playlists_scroll_generation {
+                    self.sync_and_fetch_playlist_covers()
+                } else {
+                    Task::none()
+                }
             }
             Message::PlaylistCardHovered(uuid) => {
                 self.catalog.hovered_playlist_id = uuid;
@@ -1482,8 +1549,13 @@ impl Neap {
                     .in_flight_playlist_covers
                     .remove(&playlist_uuid);
                 if let Some((w, h, pixels)) = decoded {
-                    let handle = iced::widget::image::Handle::from_rgba(w, h, pixels);
-                    self.catalog.playlist_covers.insert(playlist_uuid, handle);
+                    let is_visible = self.catalog.visible_playlist_uuids.contains(&playlist_uuid);
+                    let is_selected = self.catalog.selected_playlist.as_ref().map(|p| &p.uuid)
+                        == Some(&playlist_uuid);
+                    if is_visible || is_selected {
+                        let handle = iced::widget::image::Handle::from_rgba(w, h, pixels);
+                        self.catalog.playlist_covers.insert(playlist_uuid, handle);
+                    }
                 }
                 Task::none()
             }
@@ -1946,11 +2018,20 @@ impl Neap {
                 Task::none()
             }
             Message::SetVolume(vol) => {
+                self.playback.is_muted = false;
                 self.playback.set_volume(vol);
                 let player = self.player.clone();
                 let clamped = self.playback.volume;
                 tokio::spawn(async move {
                     let _ = player.set_volume(clamped).await;
+                });
+                Task::none()
+            }
+            Message::ToggleMute => {
+                let target = self.playback.toggle_mute();
+                let player = self.player.clone();
+                tokio::spawn(async move {
+                    let _ = player.set_volume(target).await;
                 });
                 Task::none()
             }
@@ -2003,13 +2084,66 @@ impl Neap {
                     Task::none()
                 }
             },
+
+            // --- Track Context Menu ---
+            Message::OpenTrackContextMenu { track, position } => {
+                self.catalog.open_track_context_menu(track, position);
+                Task::none()
+            }
+            Message::CloseTrackContextMenu => {
+                self.catalog.close_track_context_menu();
+                Task::none()
+            }
+            Message::TrackContextMenuPlayNext(track) => {
+                self.catalog.close_track_context_menu();
+                let was_empty = self.playback.current_track().is_none()
+                    && self.playback.queue.tracks().is_empty();
+                self.playback.queue.insert_next(track.clone());
+                if was_empty {
+                    Task::done(Message::PlayTrack(track))
+                } else {
+                    Task::none()
+                }
+            }
+            Message::TrackContextMenuToggleCollection(track) => {
+                self.catalog.close_track_context_menu();
+                Task::done(Message::ToggleFavoriteTrack(track.id))
+            }
+            Message::TrackContextMenuGoToAlbum(track) => {
+                self.catalog.close_track_context_menu();
+                if let Some(mut album) = track.album {
+                    if album.artists.is_empty() {
+                        album.artists = track.artists.clone();
+                    }
+                    if album.artist.is_none() {
+                        album.artist = track.artist.clone();
+                    }
+                    Task::done(Message::SelectAlbum(album))
+                } else {
+                    Task::none()
+                }
+            }
+            Message::TrackContextMenuGoToArtist(track) => {
+                self.catalog.close_track_context_menu();
+                if let Some(artist) = track
+                    .artist
+                    .clone()
+                    .or_else(|| track.artists.first().cloned())
+                {
+                    Task::done(Message::SelectArtist(artist))
+                } else {
+                    Task::none()
+                }
+            }
         }
     }
 
     fn apply_route(&mut self, route: ViewRoute) -> Task<Message> {
+        self.catalog.close_track_context_menu();
         self.catalog.close_album_sort_menu();
         self.catalog.close_playlist_sort_menu();
         self.catalog.close_new_menu();
+        self.catalog.close_create_modal();
         match route {
             ViewRoute::Collection(tab) => {
                 self.catalog.set_tab(NavTab::Collection);
@@ -2250,16 +2384,27 @@ impl Neap {
             return Task::none();
         }
 
+        let current_fetch_gen = self.catalog.albums_fetch_generation.load(Ordering::SeqCst);
         let http = self.client.http().clone();
         let mut tasks = Vec::with_capacity(missing.len());
 
         for (album_id, cover_url) in missing {
             let http_clone = http.clone();
+            let gen_check = Arc::clone(&self.catalog.albums_fetch_generation);
             tasks.push(Task::perform(
                 async move {
+                    if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
+                        return None;
+                    }
                     match http_clone.get(&cover_url).send().await {
                         Ok(res) => {
+                            if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
+                                return None;
+                            }
                             if let Ok(bytes) = res.bytes().await {
+                                if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
+                                    return None;
+                                }
                                 tokio::task::spawn_blocking(move || {
                                     image::load_from_memory(&bytes).ok().map(|img| {
                                         let rgba = img.to_rgba8();
@@ -2290,17 +2435,31 @@ impl Neap {
             return Task::none();
         }
 
+        let current_fetch_gen = self
+            .catalog
+            .playlists_fetch_generation
+            .load(Ordering::SeqCst);
         let http = self.client.http().clone();
         let mut tasks = Vec::with_capacity(missing.len());
 
         for (uuid, cover_url) in missing {
             let http_clone = http.clone();
             let uuid_msg = uuid.clone();
+            let gen_check = Arc::clone(&self.catalog.playlists_fetch_generation);
             tasks.push(Task::perform(
                 async move {
+                    if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
+                        return None;
+                    }
                     match http_clone.get(&cover_url).send().await {
                         Ok(res) => {
+                            if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
+                                return None;
+                            }
                             if let Ok(bytes) = res.bytes().await {
+                                if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
+                                    return None;
+                                }
                                 tokio::task::spawn_blocking(move || {
                                     image::load_from_memory(&bytes).ok().map(|img| {
                                         let rgba = img.to_rgba8();
@@ -2334,16 +2493,27 @@ impl Neap {
             return Task::none();
         }
 
+        let current_fetch_gen = self.catalog.artists_fetch_generation.load(Ordering::SeqCst);
         let http = self.client.http().clone();
         let mut tasks = Vec::with_capacity(missing.len());
 
         for (artist_id, picture_url) in missing {
             let http_clone = http.clone();
+            let gen_check = Arc::clone(&self.catalog.artists_fetch_generation);
             tasks.push(Task::perform(
                 async move {
+                    if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
+                        return None;
+                    }
                     match http_clone.get(&picture_url).send().await {
                         Ok(res) => {
+                            if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
+                                return None;
+                            }
                             if let Ok(bytes) = res.bytes().await {
+                                if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
+                                    return None;
+                                }
                                 tokio::task::spawn_blocking(move || {
                                     image::load_from_memory(&bytes).ok().map(|img| {
                                         let rgba = img.to_rgba8();
@@ -2488,10 +2658,37 @@ impl Neap {
                 ]
                 .height(Length::Fill);
 
-                column![main_area, views::view_playback_bar(&self.playback)]
+                let app_layout = column![main_area, views::view_playback_bar(&self.playback)]
                     .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
+                    .height(Length::Fill);
+
+                let app_layout: Element<'_, Message> =
+                    if let Some(ref menu_state) = self.catalog.track_context_menu {
+                        views::overlay_dropdown(
+                            app_layout,
+                            views::view_track_context_menu(&self.catalog, menu_state),
+                            views::OverlayPlacement::AtPoint(menu_state.position),
+                            Message::CloseTrackContextMenu,
+                        )
+                    } else {
+                        app_layout.into()
+                    };
+
+                if self.catalog.is_create_playlist_modal_open {
+                    views::overlay_modal(
+                        app_layout,
+                        views::playlists::view_create_playlist_modal(&self.catalog),
+                        Message::CloseCreateModal,
+                    )
+                } else if self.catalog.is_create_folder_modal_open {
+                    views::overlay_modal(
+                        app_layout,
+                        views::playlists::view_create_folder_modal(&self.catalog),
+                        Message::CloseCreateModal,
+                    )
+                } else {
+                    app_layout
+                }
             }
         };
 

@@ -37,6 +37,8 @@ pub const ICON_BOOKMARK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewB
 
 pub const ICON_VOLUME: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>"#;
 
+pub const ICON_VOLUME_MUTE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>"#;
+
 pub const ICON_MUSIC: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>"#;
 
 pub const ICON_DOT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" fill="currentColor"><circle cx="5" cy="5" r="4"/></svg>"#;
@@ -150,6 +152,12 @@ pub fn cached_handle(svg_str: &'static str) -> Handle {
                 .get_or_init(|| Handle::from_memory(ICON_VOLUME.as_bytes()))
                 .clone()
         }
+        ICON_VOLUME_MUTE => {
+            static HANDLE: OnceLock<Handle> = OnceLock::new();
+            HANDLE
+                .get_or_init(|| Handle::from_memory(ICON_VOLUME_MUTE.as_bytes()))
+                .clone()
+        }
         ICON_MUSIC => {
             static HANDLE: OnceLock<Handle> = OnceLock::new();
             HANDLE
@@ -244,6 +252,7 @@ mod tests {
             ICON_PROFILE,
             ICON_BOOKMARK,
             ICON_VOLUME,
+            ICON_VOLUME_MUTE,
             ICON_MUSIC,
             ICON_DOT,
             ICON_CHEVRON_LEFT,

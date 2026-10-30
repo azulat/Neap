@@ -296,28 +296,59 @@ pub fn view_playback_bar<'a>(playback: &'a PlaybackState) -> Element<'a, Message
         .on_press(Message::ToggleQuality)
         .style(theme::quality_tier_button(effective_tier));
 
+    let volume_slider_style = if playback.is_muted {
+        theme::technical_slider_muted
+    } else {
+        theme::technical_slider
+    };
+
     let volume_slider = with_pointer(
         slider(0.0..=1.0, playback.volume, Message::SetVolume)
             .step(0.02_f32)
-            .style(theme::technical_slider)
+            .style(volume_slider_style)
             .width(Length::Fixed(90.0)),
     );
 
-    let volume_icon = icons::icon(icons::ICON_VOLUME, 14.0, theme::COLOR_TEXT_MUTED);
+    let (volume_icon_svg, volume_icon_color) = if playback.is_muted {
+        (icons::ICON_VOLUME_MUTE, theme::COLOR_TEXT_SECONDARY)
+    } else {
+        (icons::ICON_VOLUME, theme::COLOR_TEXT_MUTED)
+    };
+
+    let volume_button = with_pointer(
+        button(
+            container(icons::icon(volume_icon_svg, 14.0, volume_icon_color))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+        .width(Length::Fixed(24.0))
+        .height(Length::Fixed(24.0))
+        .padding(0)
+        .on_press(Message::ToggleMute)
+        .style(theme::ghost_button),
+    );
+
+    let pct_color = if playback.is_muted {
+        theme::COLOR_TEXT_MUTED
+    } else {
+        theme::COLOR_TEXT_SECONDARY
+    };
 
     let volume_pct_container = container(
         text(format!("{vol_pct}%"))
             .size(11)
             .font(theme::FONT_MONO)
             .wrapping(iced::widget::text::Wrapping::None)
-            .color(theme::COLOR_TEXT_SECONDARY),
+            .color(pct_color),
     )
     .width(Length::Fixed(38.0))
     .height(Length::Fixed(16.0))
     .align_x(Alignment::End)
     .center_y(Length::Fixed(16.0));
 
-    let volume_group = row![volume_icon, volume_slider, volume_pct_container]
+    let volume_group = row![volume_button, volume_slider, volume_pct_container]
         .spacing(6)
         .align_y(Alignment::Center);
 

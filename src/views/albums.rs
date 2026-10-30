@@ -2,8 +2,8 @@
 
 use api::{format_duration_secs, Album};
 use iced::widget::{
-    button, column, container, horizontal_space, image, row, scrollable, stack, svg, text,
-    text_input, vertical_space,
+    button, column, container, horizontal_space, image, row, scrollable, svg, text, text_input,
+    vertical_space,
 };
 use iced::{Alignment, Element, Length, Padding};
 
@@ -272,17 +272,15 @@ pub fn view_album_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
         .height(Length::Fill);
 
     if catalog.is_album_sort_menu_open {
-        let (col, dir) = catalog.albums_sort;
-        let menu_layer = dropdown::view_sort_menu_layer(
-            col,
-            dir,
+        dropdown::view_sort_menu_layer(
+            main_view,
+            catalog.albums_sort,
             &AlbumSortColumn::OPTIONS,
             398.0,
             38.0,
             Message::CloseAlbumSortMenu,
             Message::SelectAlbumSort,
-        );
-        stack![main_view, menu_layer].into()
+        )
     } else {
         main_view.into()
     }
@@ -585,6 +583,7 @@ pub fn view_album_detail<'a>(
 
         for (idx, track) in catalog.album_tracks.iter().enumerate() {
             let is_current = current_track_id == Some(track.id);
+            let is_menu_open = catalog.is_track_context_menu_open(track.id);
             let dur_str = format_duration_secs(track.duration);
             let display_title = theme::truncate_text(&track.title, title_w, 12.0);
             let display_artist = theme::truncate_text(track.artist_name(), artist_w, 11.0);
@@ -735,9 +734,13 @@ pub fn view_album_detail<'a>(
                 left: 12.0,
             })
             .on_press_maybe((!is_tracks_loading).then(|| Message::PlayTrack(track.clone())))
-            .style(theme::track_row_button(is_current));
+            .style(theme::track_row_button(is_current, is_menu_open));
 
-            tracks_col = tracks_col.push(row_btn);
+            let row_element = crate::views::context_menu::track_context_menu_area(
+                with_pointer(row_btn),
+                track.clone(),
+            );
+            tracks_col = tracks_col.push(row_element);
         }
     }
 

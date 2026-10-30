@@ -51,6 +51,17 @@ pub enum Message {
         result: Result<(), String>,
     },
 
+    // Track Context Menu
+    OpenTrackContextMenu {
+        track: Track,
+        position: iced::Point,
+    },
+    CloseTrackContextMenu,
+    TrackContextMenuPlayNext(Track),
+    TrackContextMenuToggleCollection(Track),
+    TrackContextMenuGoToAlbum(Track),
+    TrackContextMenuGoToArtist(Track),
+
     // Search Index
     BuildSearchIndex,
     SearchIndexBuilt(Result<SearchIndexPayload, String>),
@@ -68,6 +79,7 @@ pub enum Message {
     LoadMoreAlbums,
     MoreAlbumsLoaded(Result<PaginatedPage<Album>, String>),
     AlbumsScrolled(iced::widget::scrollable::Viewport),
+    AlbumsScrollDebounceTick(u64),
     AlbumSearchInputChanged(String),
     ClearAlbumSearch,
     ToggleAlbumSortMenu,
@@ -112,6 +124,7 @@ pub enum Message {
     LoadMoreArtists,
     MoreArtistsLoaded(Result<PaginatedPage<Artist>, String>),
     ArtistsScrolled(iced::widget::scrollable::Viewport),
+    ArtistsScrollDebounceTick(u64),
     ArtistSearchInputChanged(String),
     ClearArtistSearch,
     SelectArtist(Artist),
@@ -161,6 +174,7 @@ pub enum Message {
     },
     PlaylistCardHovered(Option<String>),
     PlaylistsScrolled(iced::widget::scrollable::Viewport),
+    PlaylistsScrollDebounceTick(u64),
     PlaylistSearchInputChanged(String),
     ClearPlaylistSearch,
     PlaylistTrackSearchInputChanged(String),
@@ -193,6 +207,7 @@ pub enum Message {
     TogglePlayPause,
     ToggleShuffle,
     ToggleRepeat,
+    ToggleMute,
     Seek(Duration),
     SeekPreview(Duration),
     SeekRelease,

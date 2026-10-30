@@ -246,6 +246,43 @@ impl PlaybackQueue {
         self.tracks.get(prev_idx)
     }
 
+    /// Insert a track to be played immediately after the current track.
+    /// If the queue is empty, sets this track as the current track.
+    pub fn insert_next(&mut self, track: Track) {
+        if self.tracks.is_empty() || self.current_index.is_none() {
+            self.tracks.push(track);
+            self.current_index = Some(0);
+            if self.is_shuffled {
+                self.shuffle_indices = vec![0];
+                self.shuffle_pos = 0;
+            }
+            return;
+        }
+
+        let curr = self.current_index.unwrap();
+        let insert_idx = curr + 1;
+        self.tracks.insert(insert_idx, track);
+
+        // Adjust history indices if any historical items were after curr
+        for h in &mut self.history {
+            if *h >= insert_idx {
+                *h += 1;
+            }
+        }
+
+        // Adjust shuffle indices
+        if self.is_shuffled {
+            for idx in &mut self.shuffle_indices {
+                if *idx >= insert_idx {
+                    *idx += 1;
+                }
+            }
+            // Insert the new track right after current shuffle position
+            let next_shuffle_pos = (self.shuffle_pos + 1).min(self.shuffle_indices.len());
+            self.shuffle_indices.insert(next_shuffle_pos, insert_idx);
+        }
+    }
+
     /// Loads tracks into the queue and starts sequential playback from the specified index.
     /// Disables shuffle mode and resets the history stack to the starting track.
     pub fn play_sequential(&mut self, tracks: Vec<Track>, start_index: usize) -> Option<&Track> {
@@ -484,5 +521,68 @@ mod tests {
         // Playing same track 2 again does not push duplicate
         queue.play_index(2);
         assert_eq!(queue.history.len(), 2);
+    }
+
+    #[test]
+    fn test_insert_next_sequential() {
+        let mut queue = PlaybackQueue::new();
+        let tracks = create_dummy_tracks(3); // IDs 0, 1, 2
+        queue.play_sequential(tracks, 0); // Currently playing 0
+
+        // Insert new track with ID 999
+        let mut inserted_track = create_dummy_tracks(1).pop().unwrap();
+        inserted_track.id = 999;
+        inserted_track.title = "Inserted Track".into();
+        queue.insert_next(inserted_track);
+
+        // Queue length is now 4
+        assert_eq!(queue.len(), 4);
+        assert_eq!(queue.current_track().unwrap().id, 0);
+
+        // Next track advance must yield the inserted track (ID 999)
+        let next_track = queue.advance_next(false).expect("Should play next track");
+        assert_eq!(next_track.id, 999);
+
+        // After 999, original tracks resume (ID 1, then ID 2)
+        let next_track2 = queue.advance_next(false).expect("Should play track 1");
+        assert_eq!(next_track2.id, 1);
+
+        let next_track3 = queue.advance_next(false).expect("Should play track 2");
+        assert_eq!(next_track3.id, 2);
+
+        assert!(queue.advance_next(false).is_none());
+    }
+
+    #[test]
+    fn test_insert_next_shuffled() {
+        let mut queue = PlaybackQueue::new();
+        let tracks = create_dummy_tracks(5);
+        queue.play_shuffled(tracks);
+
+        let current_id = queue.current_track().unwrap().id;
+
+        let mut inserted_track = create_dummy_tracks(1).pop().unwrap();
+        inserted_track.id = 888;
+        queue.insert_next(inserted_track);
+
+        assert_eq!(queue.len(), 6);
+        assert_eq!(queue.current_track().unwrap().id, current_id);
+
+        // In shuffle mode, next advanced track must be the inserted track
+        let next = queue.advance_next(false).expect("Should play next track");
+        assert_eq!(next.id, 888);
+    }
+
+    #[test]
+    fn test_insert_next_empty() {
+        let mut queue = PlaybackQueue::new();
+        assert!(queue.is_empty());
+
+        let mut track = create_dummy_tracks(1).pop().unwrap();
+        track.id = 777;
+        queue.insert_next(track);
+
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.current_track().unwrap().id, 777);
     }
 }

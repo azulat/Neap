@@ -1,6 +1,6 @@
 //! Technical brutalist dropdown components for sorting and actions.
 
-use iced::widget::{button, column, container, horizontal_space, row, stack, text, vertical_space};
+use iced::widget::{button, column, container, horizontal_space, row, text};
 use iced::{Alignment, Element, Length, Padding};
 
 use crate::icons;
@@ -75,14 +75,11 @@ pub fn view_sort_dropdown_trigger<'a, T: Copy + PartialEq + 'static>(
     .into()
 }
 
-/// Render the popup menu layer for sorting with full outside-click dismissal.
-pub fn view_sort_menu_layer<'a, T: Copy + PartialEq + 'static>(
+/// Render the pure menu content container for sorting.
+pub fn view_sort_menu_content<'a, T: Copy + PartialEq + 'static>(
     current_col: T,
     current_dir: SortDirection,
     options: &'static [SortOption<T>],
-    left_offset: f32,
-    top_offset: f32,
-    on_close: Message,
     on_select: impl Fn(T) -> Message + 'static,
 ) -> Element<'a, Message> {
     let mut menu_col = column![].spacing(2);
@@ -127,39 +124,34 @@ pub fn view_sort_menu_layer<'a, T: Copy + PartialEq + 'static>(
         menu_col = menu_col.push(item_btn);
     }
 
-    let menu_container = container(menu_col)
+    container(menu_col)
         .width(Length::Fixed(144.0))
         .padding(4)
-        .style(theme::sort_menu_container);
+        .style(theme::sort_menu_container)
+        .into()
+}
 
-    let backdrop = button(
-        container(horizontal_space())
-            .width(Length::Fill)
-            .height(Length::Fill),
+/// Render the popup menu layer for sorting wrapped with OverlayHost.
+pub fn view_sort_menu_layer<'a, T: Copy + PartialEq + 'static>(
+    base: impl Into<Element<'a, Message>>,
+    current_sort: (T, SortDirection),
+    options: &'static [SortOption<T>],
+    left_offset: f32,
+    top_offset: f32,
+    on_close: Message,
+    on_select: impl Fn(T) -> Message + 'static,
+) -> Element<'a, Message> {
+    let (col, dir) = current_sort;
+    let menu = view_sort_menu_content(col, dir, options, on_select);
+    crate::views::overlay::overlay_dropdown(
+        base,
+        menu,
+        crate::views::overlay::OverlayPlacement::TopLeft {
+            left: left_offset,
+            top: top_offset,
+        },
+        on_close,
     )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .padding(0)
-    .on_press(on_close)
-    .style(theme::transparent_backdrop_button);
-
-    let menu_row = row![
-        horizontal_space().width(Length::Fixed(left_offset)),
-        menu_container,
-        horizontal_space(),
-    ]
-    .width(Length::Fill)
-    .align_y(Alignment::Start);
-
-    let menu_layer = container(
-        column![vertical_space().height(Length::Fixed(top_offset)), menu_row,]
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill);
-
-    stack![backdrop, menu_layer].into()
 }
 
 /// Render the "+ New" trigger button.
@@ -195,10 +187,8 @@ pub fn view_new_button<'a>(is_open: bool, on_toggle: Message) -> Element<'a, Mes
     )
 }
 
-/// Render the popup menu layer for "+ New" with Playlist and Folder options.
-pub fn view_new_menu_layer<'a>(
-    top_offset: f32,
-    on_close: Message,
+/// Render the pure menu content container for "+ New" (Playlist and Folder options).
+pub fn view_new_menu_content<'a>(
     on_select_playlist: Message,
     on_select_folder: Message,
 ) -> Element<'a, Message> {
@@ -258,37 +248,29 @@ pub fn view_new_menu_layer<'a>(
 
     let menu_col = column![playlist_btn, folder_btn].spacing(2);
 
-    let menu_container = container(menu_col)
+    container(menu_col)
         .width(Length::Fixed(130.0))
         .padding(4)
-        .style(theme::sort_menu_container);
+        .style(theme::sort_menu_container)
+        .into()
+}
 
-    let backdrop = button(
-        container(horizontal_space())
-            .width(Length::Fill)
-            .height(Length::Fill),
+/// Render the popup menu layer for "+ New" wrapped with OverlayHost.
+pub fn view_new_menu_layer<'a>(
+    base: impl Into<Element<'a, Message>>,
+    top_offset: f32,
+    on_close: Message,
+    on_select_playlist: Message,
+    on_select_folder: Message,
+) -> Element<'a, Message> {
+    let menu = view_new_menu_content(on_select_playlist, on_select_folder);
+    crate::views::overlay::overlay_dropdown(
+        base,
+        menu,
+        crate::views::overlay::OverlayPlacement::TopRight {
+            top: top_offset,
+            right: theme::SCROLLBAR_GUTTER,
+        },
+        on_close,
     )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .padding(0)
-    .on_press(on_close)
-    .style(theme::transparent_backdrop_button);
-
-    let menu_row = row![
-        horizontal_space(),
-        menu_container,
-        horizontal_space().width(Length::Fixed(theme::SCROLLBAR_GUTTER)),
-    ]
-    .width(Length::Fill)
-    .align_y(Alignment::Start);
-
-    let menu_layer = container(
-        column![vertical_space().height(Length::Fixed(top_offset)), menu_row,]
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill);
-
-    stack![backdrop, menu_layer].into()
 }

@@ -12,6 +12,7 @@ pub struct PlaybackState {
     pub status: PlaybackStatus,
     pub current_position: Duration,
     pub volume: f32,
+    pub is_muted: bool,
     pub quality_tier: TidalQualityTier,
     pub cover_handle: Option<image::Handle>,
     pub queue: PlaybackQueue,
@@ -31,6 +32,7 @@ impl PlaybackState {
             status: PlaybackStatus::Stopped,
             current_position: Duration::ZERO,
             volume: 1.0,
+            is_muted: false,
             quality_tier: TidalQualityTier::High,
             cover_handle: None,
             queue: PlaybackQueue::new(),
@@ -59,6 +61,21 @@ impl PlaybackState {
     /// Return the volume rounded as an integer percentage (0..=100) in steps of 2%.
     pub fn volume_percent(&self) -> u32 {
         (self.volume * 100.0).round() as u32
+    }
+
+    /// Toggle mute state while retaining the prior volume setting.
+    /// If unmuting when stored volume is 0.0, resets to 0.20 (20%).
+    /// Returns 0.0 if muted, or the unmuted volume level to send to the audio engine.
+    pub fn toggle_mute(&mut self) -> f32 {
+        self.is_muted = !self.is_muted;
+        if !self.is_muted && self.volume == 0.0 {
+            self.set_volume(0.20);
+        }
+        if self.is_muted {
+            0.0
+        } else {
+            self.volume
+        }
     }
 
     /// Update playback position with 1 Hz throttling to prevent excessive UI redraw cycles.
@@ -147,6 +164,38 @@ mod tests {
         playback.set_volume(-0.05);
         assert_eq!(playback.volume, 0.0);
         assert_eq!(playback.volume_percent(), 0);
+    }
+
+    #[test]
+    fn test_toggle_mute_retention() {
+        let mut playback = PlaybackState::new();
+        assert!(!playback.is_muted);
+        assert_eq!(playback.volume, 1.0);
+
+        // Set volume to 74%
+        playback.set_volume(0.74);
+        assert_eq!(playback.volume_percent(), 74);
+
+        // Mute: volume level is preserved, returns 0.0 for audio sink
+        let audio_target = playback.toggle_mute();
+        assert!(playback.is_muted);
+        assert!((playback.volume - 0.74).abs() < 1e-5);
+        assert_eq!(audio_target, 0.0);
+
+        // Unmute: returns previous volume level
+        let audio_target = playback.toggle_mute();
+        assert!(!playback.is_muted);
+        assert!((playback.volume - 0.74).abs() < 1e-5);
+        assert_eq!(audio_target, playback.volume);
+
+        // Mute when volume is zero, unmuting restores sensible default (20%)
+        playback.set_volume(0.0);
+        playback.toggle_mute(); // Muted
+        assert!(playback.is_muted);
+        let audio_target = playback.toggle_mute(); // Unmuted
+        assert!(!playback.is_muted);
+        assert_eq!(audio_target, 0.20);
+        assert_eq!(playback.volume, 0.20);
     }
 
     #[test]

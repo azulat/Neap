@@ -232,6 +232,7 @@ pub fn view_tracks_table<'a>(
             let actual_idx = start_idx + offset;
             let track_id = track.id();
             let is_current = current_track_id == Some(track_id);
+            let is_menu_open = catalog.is_track_context_menu_open(track_id);
             let dur_str = format_duration_secs(track.duration());
             let display_title = theme::truncate_text(track.title(), title_w, 12.0);
             let display_artist = theme::truncate_text(track.artist_name(), artist_w, 11.0);
@@ -392,10 +393,14 @@ pub fn view_tracks_table<'a>(
                 bottom: 0.0,
                 left: 12.0,
             })
-            .on_press_maybe((!is_dimmed).then(|| Message::PlayTrack(track_obj)))
-            .style(theme::track_row_button(is_current));
+            .on_press_maybe((!is_dimmed).then(|| Message::PlayTrack(track_obj.clone())))
+            .style(theme::track_row_button(is_current, is_menu_open));
 
-            tracks_col = tracks_col.push(row_btn);
+            let row_element = crate::views::context_menu::track_context_menu_area(
+                with_pointer(row_btn),
+                track_obj,
+            );
+            tracks_col = tracks_col.push(row_element);
         }
 
         let bottom_spacer = (total_tracks.saturating_sub(end_idx)) as f32 * TRACK_ROW_STRIDE;

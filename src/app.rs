@@ -1,7 +1,6 @@
 //! Neap Application Coordinator (The Elm Architecture MVU).
 
 use iced::futures::SinkExt;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
@@ -11,7 +10,7 @@ use audio::{AudioEvent, AudioPlayer, PlaybackStatus};
 use iced::widget::{column, container, row};
 use iced::{Element, Length, Subscription, Task};
 
-use crate::message::Message;
+use crate::message::{CoverLoadOutcome, Message};
 use crate::platform;
 use crate::state::{
     AlbumSortColumn, AuthState, CatalogState, CollectionTab, NavTab, PlaybackState, SortDirection,
@@ -28,6 +27,7 @@ pub struct Neap {
     pub auth: AuthState,
     pub catalog: CatalogState,
     pub playback: PlaybackState,
+    pub cover_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl Neap {
@@ -43,6 +43,7 @@ impl Neap {
             auth: AuthState::CheckingSavedSession,
             catalog: CatalogState::new(),
             playback: PlaybackState::new(),
+            cover_semaphore: Arc::new(tokio::sync::Semaphore::new(12)),
         };
 
         let init_task = iced::window::get_latest()
@@ -752,17 +753,26 @@ impl Neap {
                     Task::none()
                 }
             }
-            Message::AlbumCoverLoaded { album_id, decoded } => {
+            Message::AlbumCoverLoaded { album_id, outcome } => {
                 self.catalog.in_flight_covers.remove(&album_id);
-                if let Some((w, h, pixels)) = decoded {
-                    let is_visible = self.catalog.visible_album_ids.contains(&album_id);
-                    let is_selected =
-                        self.catalog.selected_album.as_ref().map(|a| a.id) == Some(album_id);
-                    if is_visible || is_selected {
-                        self.catalog.album_covers.insert(
-                            album_id,
-                            iced::widget::image::Handle::from_rgba(w, h, pixels),
-                        );
+                match outcome {
+                    CoverLoadOutcome::Loaded(w, h, pixels) => {
+                        if self.catalog.is_album_cover_needed(album_id) {
+                            self.catalog.album_covers.insert(
+                                album_id,
+                                iced::widget::image::Handle::from_rgba(w, h, pixels),
+                            );
+                        }
+                    }
+                    CoverLoadOutcome::Cancelled => {
+                        if self.catalog.is_album_cover_needed(album_id)
+                            && !self.catalog.album_covers.contains_key(&album_id)
+                        {
+                            return self.sync_and_fetch_album_covers();
+                        }
+                    }
+                    CoverLoadOutcome::Failed => {
+                        self.catalog.failed_album_covers.insert(album_id);
                     }
                 }
                 Task::none()
@@ -811,34 +821,11 @@ impl Neap {
                 // Ensure album cover is loaded into catalog cache if not already present
                 if !self.catalog.album_covers.contains_key(&album_id)
                     && !self.catalog.in_flight_covers.contains(&album_id)
+                    && !self.catalog.failed_album_covers.contains(&album_id)
                 {
                     if let Some(url) = cover_url {
                         self.catalog.in_flight_covers.insert(album_id);
-                        let http = self.client.http().clone();
-                        tasks.push(Task::perform(
-                            async move {
-                                match http.get(&url).send().await {
-                                    Ok(res) => {
-                                        if let Ok(bytes) = res.bytes().await {
-                                            tokio::task::spawn_blocking(move || {
-                                                image::load_from_memory(&bytes).ok().map(|img| {
-                                                    let rgba = img.to_rgba8();
-                                                    let (w, h) = rgba.dimensions();
-                                                    (w, h, rgba.into_raw())
-                                                })
-                                            })
-                                            .await
-                                            .ok()
-                                            .flatten()
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    Err(_) => None,
-                                }
-                            },
-                            move |decoded| Message::AlbumCoverLoaded { album_id, decoded },
-                        ));
+                        tasks.push(self.fetch_single_album_cover(album_id, url));
                     }
                 }
 
@@ -875,39 +862,11 @@ impl Neap {
                             // If cover was missing in initial stub, fetch it now with full album's cover url
                             if !self.catalog.album_covers.contains_key(&album_id)
                                 && !self.catalog.in_flight_covers.contains(&album_id)
+                                && !self.catalog.failed_album_covers.contains(&album_id)
                             {
                                 if let Some(url) = full_album.cover_url(320) {
                                     self.catalog.in_flight_covers.insert(album_id);
-                                    let http = self.client.http().clone();
-                                    return Task::perform(
-                                        async move {
-                                            match http.get(&url).send().await {
-                                                Ok(res) => {
-                                                    if let Ok(bytes) = res.bytes().await {
-                                                        tokio::task::spawn_blocking(move || {
-                                                            image::load_from_memory(&bytes)
-                                                                .ok()
-                                                                .map(|img| {
-                                                                    let rgba = img.to_rgba8();
-                                                                    let (w, h) = rgba.dimensions();
-                                                                    (w, h, rgba.into_raw())
-                                                                })
-                                                        })
-                                                        .await
-                                                        .ok()
-                                                        .flatten()
-                                                    } else {
-                                                        None
-                                                    }
-                                                }
-                                                Err(_) => None,
-                                            }
-                                        },
-                                        move |decoded| Message::AlbumCoverLoaded {
-                                            album_id,
-                                            decoded,
-                                        },
-                                    );
+                                    return self.fetch_single_album_cover(album_id, url);
                                 }
                             }
                         }
@@ -1182,17 +1141,26 @@ impl Neap {
                     Task::none()
                 }
             }
-            Message::ArtistCoverLoaded { artist_id, decoded } => {
+            Message::ArtistCoverLoaded { artist_id, outcome } => {
                 self.catalog.in_flight_artist_covers.remove(&artist_id);
-                if let Some((w, h, pixels)) = decoded {
-                    let is_visible = self.catalog.visible_artist_ids.contains(&artist_id);
-                    let is_selected =
-                        self.catalog.selected_artist.as_ref().map(|a| a.id) == Some(artist_id);
-                    if is_visible || is_selected {
-                        self.catalog.artist_covers.insert(
-                            artist_id,
-                            iced::widget::image::Handle::from_rgba(w, h, pixels),
-                        );
+                match outcome {
+                    CoverLoadOutcome::Loaded(w, h, pixels) => {
+                        if self.catalog.is_artist_cover_needed(artist_id) {
+                            self.catalog.artist_covers.insert(
+                                artist_id,
+                                iced::widget::image::Handle::from_rgba(w, h, pixels),
+                            );
+                        }
+                    }
+                    CoverLoadOutcome::Cancelled => {
+                        if self.catalog.is_artist_cover_needed(artist_id)
+                            && !self.catalog.artist_covers.contains_key(&artist_id)
+                        {
+                            return self.sync_and_fetch_artist_covers();
+                        }
+                    }
+                    CoverLoadOutcome::Failed => {
+                        self.catalog.failed_artist_covers.insert(artist_id);
                     }
                 }
                 Task::none()
@@ -1209,35 +1177,13 @@ impl Neap {
                 let client = self.client.clone();
 
                 let mut tasks = Vec::new();
-                if !self.catalog.artist_covers.contains_key(&artist_id) {
+                if !self.catalog.artist_covers.contains_key(&artist_id)
+                    && !self.catalog.in_flight_artist_covers.contains(&artist_id)
+                    && !self.catalog.failed_artist_covers.contains(&artist_id)
+                {
                     if let Some(pic_url) = artist.picture_url(320) {
-                        let http = self.client.http().clone();
-                        tasks.push(Task::perform(
-                            async move {
-                                match http.get(&pic_url).send().await {
-                                    Ok(res) => {
-                                        if let Ok(bytes) = res.bytes().await {
-                                            tokio::task::spawn_blocking(move || {
-                                                image::load_from_memory(&bytes).ok().map(|img| {
-                                                    let rgba = img.to_rgba8();
-                                                    let (w, h) = rgba.dimensions();
-                                                    let mut raw = rgba.into_raw();
-                                                    apply_circular_mask(&mut raw, w, h);
-                                                    (w, h, raw)
-                                                })
-                                            })
-                                            .await
-                                            .ok()
-                                            .flatten()
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    Err(_) => None,
-                                }
-                            },
-                            move |decoded| Message::ArtistCoverLoaded { artist_id, decoded },
-                        ));
+                        self.catalog.in_flight_artist_covers.insert(artist_id);
+                        tasks.push(self.fetch_single_artist_cover(artist_id, pic_url));
                     }
                 }
 
@@ -1543,18 +1489,27 @@ impl Neap {
             }
             Message::PlaylistCoverLoaded {
                 playlist_uuid,
-                decoded,
+                outcome,
             } => {
                 self.catalog
                     .in_flight_playlist_covers
                     .remove(&playlist_uuid);
-                if let Some((w, h, pixels)) = decoded {
-                    let is_visible = self.catalog.visible_playlist_uuids.contains(&playlist_uuid);
-                    let is_selected = self.catalog.selected_playlist.as_ref().map(|p| &p.uuid)
-                        == Some(&playlist_uuid);
-                    if is_visible || is_selected {
-                        let handle = iced::widget::image::Handle::from_rgba(w, h, pixels);
-                        self.catalog.playlist_covers.insert(playlist_uuid, handle);
+                match outcome {
+                    CoverLoadOutcome::Loaded(w, h, pixels) => {
+                        if self.catalog.is_playlist_cover_needed(&playlist_uuid) {
+                            let handle = iced::widget::image::Handle::from_rgba(w, h, pixels);
+                            self.catalog.playlist_covers.insert(playlist_uuid, handle);
+                        }
+                    }
+                    CoverLoadOutcome::Cancelled => {
+                        if self.catalog.is_playlist_cover_needed(&playlist_uuid)
+                            && !self.catalog.playlist_covers.contains_key(&playlist_uuid)
+                        {
+                            return self.sync_and_fetch_playlist_covers();
+                        }
+                    }
+                    CoverLoadOutcome::Failed => {
+                        self.catalog.failed_playlist_covers.insert(playlist_uuid);
                     }
                 }
                 Task::none()
@@ -2225,35 +2180,13 @@ impl Neap {
                 let client = self.client.clone();
 
                 let mut tasks = Vec::new();
-                if !self.catalog.artist_covers.contains_key(&artist_id) {
+                if !self.catalog.artist_covers.contains_key(&artist_id)
+                    && !self.catalog.in_flight_artist_covers.contains(&artist_id)
+                    && !self.catalog.failed_artist_covers.contains(&artist_id)
+                {
                     if let Some(pic_url) = artist.picture_url(320) {
-                        let http = self.client.http().clone();
-                        tasks.push(Task::perform(
-                            async move {
-                                match http.get(&pic_url).send().await {
-                                    Ok(res) => {
-                                        if let Ok(bytes) = res.bytes().await {
-                                            tokio::task::spawn_blocking(move || {
-                                                image::load_from_memory(&bytes).ok().map(|img| {
-                                                    let rgba = img.to_rgba8();
-                                                    let (w, h) = rgba.dimensions();
-                                                    let mut raw = rgba.into_raw();
-                                                    apply_circular_mask(&mut raw, w, h);
-                                                    (w, h, raw)
-                                                })
-                                            })
-                                            .await
-                                            .ok()
-                                            .flatten()
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    Err(_) => None,
-                                }
-                            },
-                            move |decoded| Message::ArtistCoverLoaded { artist_id, decoded },
-                        ));
+                        self.catalog.in_flight_artist_covers.insert(artist_id);
+                        tasks.push(self.fetch_single_artist_cover(artist_id, pic_url));
                     }
                 }
 
@@ -2305,38 +2238,20 @@ impl Neap {
                     },
                 )];
 
-                if !self.catalog.playlist_covers.contains_key(&playlist.uuid) {
+                if !self.catalog.playlist_covers.contains_key(&playlist.uuid)
+                    && !self
+                        .catalog
+                        .in_flight_playlist_covers
+                        .contains(&playlist.uuid)
+                    && !self.catalog.failed_playlist_covers.contains(&playlist.uuid)
+                {
                     if let Some(cover_url) = playlist.cover_url(320) {
-                        let http = self.client.http().clone();
-                        let uuid = playlist.uuid.clone();
-                        let uuid_msg = uuid.clone();
-                        tasks.push(Task::perform(
-                            async move {
-                                match http.get(&cover_url).send().await {
-                                    Ok(res) => {
-                                        if let Ok(bytes) = res.bytes().await {
-                                            tokio::task::spawn_blocking(move || {
-                                                image::load_from_memory(&bytes).ok().map(|img| {
-                                                    let rgba = img.to_rgba8();
-                                                    let (w, h) = rgba.dimensions();
-                                                    (w, h, rgba.into_raw())
-                                                })
-                                            })
-                                            .await
-                                            .ok()
-                                            .flatten()
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    Err(_) => None,
-                                }
-                            },
-                            move |decoded| Message::PlaylistCoverLoaded {
-                                playlist_uuid: uuid_msg.clone(),
-                                decoded,
-                            },
-                        ));
+                        self.catalog
+                            .in_flight_playlist_covers
+                            .insert(playlist.uuid.clone());
+                        tasks.push(
+                            self.fetch_single_playlist_cover(playlist.uuid.clone(), cover_url),
+                        );
                     }
                 }
 
@@ -2378,34 +2293,44 @@ impl Neap {
         }
     }
 
-    fn sync_and_fetch_album_covers(&mut self) -> Task<Message> {
-        let missing = self.catalog.sync_visible_album_covers();
-        if missing.is_empty() {
-            return Task::none();
-        }
-
-        let current_fetch_gen = self.catalog.albums_fetch_generation.load(Ordering::SeqCst);
+    fn fetch_single_album_cover(&self, album_id: u64, cover_url: String) -> Task<Message> {
+        let needed_ids = Arc::clone(&self.catalog.shared_needed_album_ids);
+        let sem = Arc::clone(&self.cover_semaphore);
         let http = self.client.http().clone();
-        let mut tasks = Vec::with_capacity(missing.len());
 
-        for (album_id, cover_url) in missing {
-            let http_clone = http.clone();
-            let gen_check = Arc::clone(&self.catalog.albums_fetch_generation);
-            tasks.push(Task::perform(
-                async move {
-                    if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
-                        return None;
+        Task::perform(
+            async move {
+                if let Ok(lock) = needed_ids.read() {
+                    if !lock.contains(&album_id) {
+                        return CoverLoadOutcome::Cancelled;
                     }
-                    match http_clone.get(&cover_url).send().await {
-                        Ok(res) => {
-                            if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
-                                return None;
+                }
+
+                let _permit = match sem.acquire().await {
+                    Ok(p) => p,
+                    Err(_) => return CoverLoadOutcome::Failed,
+                };
+
+                if let Ok(lock) = needed_ids.read() {
+                    if !lock.contains(&album_id) {
+                        return CoverLoadOutcome::Cancelled;
+                    }
+                }
+
+                for attempt in 0..2 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        if let Ok(lock) = needed_ids.read() {
+                            if !lock.contains(&album_id) {
+                                return CoverLoadOutcome::Cancelled;
                             }
+                        }
+                    }
+
+                    match http.get(&cover_url).send().await {
+                        Ok(res) if res.status().is_success() => {
                             if let Ok(bytes) = res.bytes().await {
-                                if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
-                                    return None;
-                                }
-                                tokio::task::spawn_blocking(move || {
+                                let decoded = tokio::task::spawn_blocking(move || {
                                     image::load_from_memory(&bytes).ok().map(|img| {
                                         let rgba = img.to_rgba8();
                                         let (w, h) = rgba.dimensions();
@@ -2414,53 +2339,66 @@ impl Neap {
                                 })
                                 .await
                                 .ok()
-                                .flatten()
-                            } else {
-                                None
+                                .flatten();
+
+                                if let Some((w, h, raw)) = decoded {
+                                    return CoverLoadOutcome::Loaded(w, h, raw);
+                                }
                             }
                         }
-                        Err(_) => None,
+                        _ => {}
                     }
-                },
-                move |decoded| Message::AlbumCoverLoaded { album_id, decoded },
-            ));
-        }
+                }
 
-        Task::batch(tasks)
+                CoverLoadOutcome::Failed
+            },
+            move |outcome| Message::AlbumCoverLoaded { album_id, outcome },
+        )
     }
 
-    fn sync_and_fetch_playlist_covers(&mut self) -> Task<Message> {
-        let missing = self.catalog.sync_visible_playlist_covers();
-        if missing.is_empty() {
-            return Task::none();
-        }
-
-        let current_fetch_gen = self
-            .catalog
-            .playlists_fetch_generation
-            .load(Ordering::SeqCst);
+    fn fetch_single_playlist_cover(
+        &self,
+        playlist_uuid: String,
+        cover_url: String,
+    ) -> Task<Message> {
+        let needed_uuids = Arc::clone(&self.catalog.shared_needed_playlist_uuids);
+        let sem = Arc::clone(&self.cover_semaphore);
         let http = self.client.http().clone();
-        let mut tasks = Vec::with_capacity(missing.len());
+        let uuid_for_task = playlist_uuid.clone();
 
-        for (uuid, cover_url) in missing {
-            let http_clone = http.clone();
-            let uuid_msg = uuid.clone();
-            let gen_check = Arc::clone(&self.catalog.playlists_fetch_generation);
-            tasks.push(Task::perform(
-                async move {
-                    if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
-                        return None;
+        Task::perform(
+            async move {
+                if let Ok(lock) = needed_uuids.read() {
+                    if !lock.contains(&uuid_for_task) {
+                        return CoverLoadOutcome::Cancelled;
                     }
-                    match http_clone.get(&cover_url).send().await {
-                        Ok(res) => {
-                            if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
-                                return None;
+                }
+
+                let _permit = match sem.acquire().await {
+                    Ok(p) => p,
+                    Err(_) => return CoverLoadOutcome::Failed,
+                };
+
+                if let Ok(lock) = needed_uuids.read() {
+                    if !lock.contains(&uuid_for_task) {
+                        return CoverLoadOutcome::Cancelled;
+                    }
+                }
+
+                for attempt in 0..2 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        if let Ok(lock) = needed_uuids.read() {
+                            if !lock.contains(&uuid_for_task) {
+                                return CoverLoadOutcome::Cancelled;
                             }
+                        }
+                    }
+
+                    match http.get(&cover_url).send().await {
+                        Ok(res) if res.status().is_success() => {
                             if let Ok(bytes) = res.bytes().await {
-                                if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
-                                    return None;
-                                }
-                                tokio::task::spawn_blocking(move || {
+                                let decoded = tokio::task::spawn_blocking(move || {
                                     image::load_from_memory(&bytes).ok().map(|img| {
                                         let rgba = img.to_rgba8();
                                         let (w, h) = rgba.dimensions();
@@ -2469,52 +2407,64 @@ impl Neap {
                                 })
                                 .await
                                 .ok()
-                                .flatten()
-                            } else {
-                                None
+                                .flatten();
+
+                                if let Some((w, h, raw)) = decoded {
+                                    return CoverLoadOutcome::Loaded(w, h, raw);
+                                }
                             }
                         }
-                        Err(_) => None,
+                        _ => {}
                     }
-                },
-                move |decoded| Message::PlaylistCoverLoaded {
-                    playlist_uuid: uuid_msg.clone(),
-                    decoded,
-                },
-            ));
-        }
+                }
 
-        Task::batch(tasks)
+                CoverLoadOutcome::Failed
+            },
+            move |outcome| Message::PlaylistCoverLoaded {
+                playlist_uuid: playlist_uuid.clone(),
+                outcome,
+            },
+        )
     }
 
-    fn sync_and_fetch_artist_covers(&mut self) -> Task<Message> {
-        let missing = self.catalog.sync_visible_artist_covers();
-        if missing.is_empty() {
-            return Task::none();
-        }
-
-        let current_fetch_gen = self.catalog.artists_fetch_generation.load(Ordering::SeqCst);
+    fn fetch_single_artist_cover(&self, artist_id: u64, picture_url: String) -> Task<Message> {
+        let needed_ids = Arc::clone(&self.catalog.shared_needed_artist_ids);
+        let sem = Arc::clone(&self.cover_semaphore);
         let http = self.client.http().clone();
-        let mut tasks = Vec::with_capacity(missing.len());
 
-        for (artist_id, picture_url) in missing {
-            let http_clone = http.clone();
-            let gen_check = Arc::clone(&self.catalog.artists_fetch_generation);
-            tasks.push(Task::perform(
-                async move {
-                    if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
-                        return None;
+        Task::perform(
+            async move {
+                if let Ok(lock) = needed_ids.read() {
+                    if !lock.contains(&artist_id) {
+                        return CoverLoadOutcome::Cancelled;
                     }
-                    match http_clone.get(&picture_url).send().await {
-                        Ok(res) => {
-                            if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
-                                return None;
+                }
+
+                let _permit = match sem.acquire().await {
+                    Ok(p) => p,
+                    Err(_) => return CoverLoadOutcome::Failed,
+                };
+
+                if let Ok(lock) = needed_ids.read() {
+                    if !lock.contains(&artist_id) {
+                        return CoverLoadOutcome::Cancelled;
+                    }
+                }
+
+                for attempt in 0..2 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        if let Ok(lock) = needed_ids.read() {
+                            if !lock.contains(&artist_id) {
+                                return CoverLoadOutcome::Cancelled;
                             }
+                        }
+                    }
+
+                    match http.get(&picture_url).send().await {
+                        Ok(res) if res.status().is_success() => {
                             if let Ok(bytes) = res.bytes().await {
-                                if gen_check.load(Ordering::Relaxed) != current_fetch_gen {
-                                    return None;
-                                }
-                                tokio::task::spawn_blocking(move || {
+                                let decoded = tokio::task::spawn_blocking(move || {
                                     image::load_from_memory(&bytes).ok().map(|img| {
                                         let rgba = img.to_rgba8();
                                         let (w, h) = rgba.dimensions();
@@ -2525,17 +2475,61 @@ impl Neap {
                                 })
                                 .await
                                 .ok()
-                                .flatten()
-                            } else {
-                                None
+                                .flatten();
+
+                                if let Some((w, h, raw)) = decoded {
+                                    return CoverLoadOutcome::Loaded(w, h, raw);
+                                }
                             }
                         }
-                        Err(_) => None,
+                        _ => {}
                     }
-                },
-                move |decoded| Message::ArtistCoverLoaded { artist_id, decoded },
-            ));
+                }
+
+                CoverLoadOutcome::Failed
+            },
+            move |outcome| Message::ArtistCoverLoaded { artist_id, outcome },
+        )
+    }
+
+    fn sync_and_fetch_album_covers(&mut self) -> Task<Message> {
+        let missing = self.catalog.sync_visible_album_covers();
+        if missing.is_empty() {
+            return Task::none();
         }
+
+        let tasks: Vec<Task<Message>> = missing
+            .into_iter()
+            .map(|(album_id, cover_url)| self.fetch_single_album_cover(album_id, cover_url))
+            .collect();
+
+        Task::batch(tasks)
+    }
+
+    fn sync_and_fetch_playlist_covers(&mut self) -> Task<Message> {
+        let missing = self.catalog.sync_visible_playlist_covers();
+        if missing.is_empty() {
+            return Task::none();
+        }
+
+        let tasks: Vec<Task<Message>> = missing
+            .into_iter()
+            .map(|(uuid, cover_url)| self.fetch_single_playlist_cover(uuid, cover_url))
+            .collect();
+
+        Task::batch(tasks)
+    }
+
+    fn sync_and_fetch_artist_covers(&mut self) -> Task<Message> {
+        let missing = self.catalog.sync_visible_artist_covers();
+        if missing.is_empty() {
+            return Task::none();
+        }
+
+        let tasks: Vec<Task<Message>> = missing
+            .into_iter()
+            .map(|(artist_id, picture_url)| self.fetch_single_artist_cover(artist_id, picture_url))
+            .collect();
 
         Task::batch(tasks)
     }
@@ -2544,40 +2538,16 @@ impl Neap {
         if self.catalog.artist_albums.is_empty() {
             return Task::none();
         }
-        let http = self.client.http().clone();
+        self.catalog.update_shared_needed_album_ids();
         let mut tasks = Vec::new();
         for album in &self.catalog.artist_albums {
             if !self.catalog.album_covers.contains_key(&album.id)
                 && !self.catalog.in_flight_covers.contains(&album.id)
+                && !self.catalog.failed_album_covers.contains(&album.id)
             {
                 if let Some(url) = album.cover_url(320) {
                     self.catalog.in_flight_covers.insert(album.id);
-                    let http_clone = http.clone();
-                    let album_id = album.id;
-                    tasks.push(Task::perform(
-                        async move {
-                            match http_clone.get(&url).send().await {
-                                Ok(res) => {
-                                    if let Ok(bytes) = res.bytes().await {
-                                        tokio::task::spawn_blocking(move || {
-                                            image::load_from_memory(&bytes).ok().map(|img| {
-                                                let rgba = img.to_rgba8();
-                                                let (w, h) = rgba.dimensions();
-                                                (w, h, rgba.into_raw())
-                                            })
-                                        })
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                    } else {
-                                        None
-                                    }
-                                }
-                                Err(_) => None,
-                            }
-                        },
-                        move |decoded| Message::AlbumCoverLoaded { album_id, decoded },
-                    ));
+                    tasks.push(self.fetch_single_album_cover(album.id, url));
                 }
             }
         }

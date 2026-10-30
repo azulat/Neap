@@ -15,6 +15,13 @@ use crate::state::{
 pub type SearchIndexPayload = (Vec<CompactTrack>, Vec<CompactAlbum>, Vec<CompactArtist>);
 
 #[derive(Debug, Clone)]
+pub enum CoverLoadOutcome {
+    Loaded(u32, u32, Vec<u8>),
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
 pub enum Message {
     // Auth & Session
     CheckSavedSession,
@@ -97,7 +104,7 @@ pub enum Message {
     },
     AlbumCoverLoaded {
         album_id: u64,
-        decoded: Option<(u32, u32, Vec<u8>)>,
+        outcome: CoverLoadOutcome,
     },
     PlayAlbum(Album),
     AlbumTracksLoadedForPlay {
@@ -139,7 +146,7 @@ pub enum Message {
     },
     ArtistCoverLoaded {
         artist_id: u64,
-        decoded: Option<(u32, u32, Vec<u8>)>,
+        outcome: CoverLoadOutcome,
     },
 
     // Playlists & Folders
@@ -197,7 +204,7 @@ pub enum Message {
     NewFolderNameChanged(String),
     PlaylistCoverLoaded {
         playlist_uuid: String,
-        decoded: Option<(u32, u32, Vec<u8>)>,
+        outcome: CoverLoadOutcome,
     },
 
     // Window & Viewport

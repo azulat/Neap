@@ -5,8 +5,7 @@ use api::{
     PlaylistItem, Track,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 pub const PAGE_SIZE: u32 = 30;
 pub const MAX_CACHED_COVERS: usize = 30;
@@ -534,7 +533,8 @@ pub struct CatalogState {
     pub albums_scroll_y: f32,
     pub albums_viewport_height: f32,
     pub albums_scroll_generation: u64,
-    pub albums_fetch_generation: Arc<AtomicU64>,
+    pub shared_needed_album_ids: Arc<RwLock<HashSet<u64>>>,
+    pub failed_album_covers: HashSet<u64>,
     pub visible_album_ids: HashSet<u64>,
     pub selected_album: Option<Album>,
     pub album_tracks: Vec<Track>,
@@ -548,10 +548,11 @@ pub struct CatalogState {
     pub is_loading_more_artists: bool,
     pub artist_covers: HashMap<u64, iced::widget::image::Handle>,
     pub in_flight_artist_covers: HashSet<u64>,
+    pub failed_artist_covers: HashSet<u64>,
     pub artists_scroll_y: f32,
     pub artists_viewport_height: f32,
     pub artists_scroll_generation: u64,
-    pub artists_fetch_generation: Arc<AtomicU64>,
+    pub shared_needed_artist_ids: Arc<RwLock<HashSet<u64>>>,
     pub visible_artist_ids: HashSet<u64>,
     pub selected_artist: Option<Artist>,
     pub artist_bio: Option<String>,
@@ -586,10 +587,11 @@ pub struct CatalogState {
     pub is_new_menu_open: bool,
     pub playlist_covers: HashMap<String, iced::widget::image::Handle>,
     pub in_flight_playlist_covers: HashSet<String>,
+    pub failed_playlist_covers: HashSet<String>,
     pub playlists_scroll_y: f32,
     pub playlists_viewport_height: f32,
     pub playlists_scroll_generation: u64,
-    pub playlists_fetch_generation: Arc<AtomicU64>,
+    pub shared_needed_playlist_uuids: Arc<RwLock<HashSet<String>>>,
     pub visible_playlist_uuids: HashSet<String>,
     pub hovered_playlist_id: Option<String>,
     pub playlist_search_query: String,
@@ -658,10 +660,11 @@ impl Default for CatalogState {
             is_new_menu_open: false,
             playlist_covers: HashMap::new(),
             in_flight_playlist_covers: HashSet::new(),
+            failed_playlist_covers: HashSet::new(),
             playlists_scroll_y: 0.0,
             playlists_viewport_height: 800.0,
             playlists_scroll_generation: 0,
-            playlists_fetch_generation: Arc::new(AtomicU64::new(0)),
+            shared_needed_playlist_uuids: Arc::new(RwLock::new(HashSet::new())),
             visible_playlist_uuids: HashSet::new(),
             hovered_playlist_id: None,
             playlist_search_query: String::new(),
@@ -680,10 +683,11 @@ impl Default for CatalogState {
             new_folder_name: String::new(),
             album_covers: HashMap::new(),
             in_flight_covers: HashSet::new(),
+            failed_album_covers: HashSet::new(),
             albums_scroll_y: 0.0,
             albums_viewport_height: 800.0,
             albums_scroll_generation: 0,
-            albums_fetch_generation: Arc::new(AtomicU64::new(0)),
+            shared_needed_album_ids: Arc::new(RwLock::new(HashSet::new())),
             visible_album_ids: HashSet::new(),
             selected_album: None,
             album_tracks: Vec::new(),
@@ -697,10 +701,11 @@ impl Default for CatalogState {
             is_loading_more_artists: false,
             artist_covers: HashMap::new(),
             in_flight_artist_covers: HashSet::new(),
+            failed_artist_covers: HashSet::new(),
             artists_scroll_y: 0.0,
             artists_viewport_height: 800.0,
             artists_scroll_generation: 0,
-            artists_fetch_generation: Arc::new(AtomicU64::new(0)),
+            shared_needed_artist_ids: Arc::new(RwLock::new(HashSet::new())),
             visible_artist_ids: HashSet::new(),
             selected_artist: None,
             artist_bio: None,
@@ -909,6 +914,8 @@ impl CatalogState {
         if self.albums_reached_end {
             self.total_favorite_albums = self.favorite_albums.len() as u64;
         }
+        self.albums_scroll_y = 0.0;
+        self.failed_album_covers.clear();
         self.is_loading_albums = false;
         self.is_loading_more_albums = false;
         self.error_message = None;
@@ -1254,9 +1261,11 @@ impl CatalogState {
 
         let filtered = self.display_favorite_albums();
         if filtered.is_empty() {
-            let selected_id = self.selected_album.as_ref().map(|a| a.id);
-            self.album_covers.retain(|id, _| selected_id == Some(*id));
-            self.in_flight_covers.clear();
+            self.visible_album_ids.clear();
+            self.update_shared_needed_album_ids();
+            if let Ok(needed) = self.shared_needed_album_ids.read() {
+                self.album_covers.retain(|id, _| needed.contains(id));
+            }
             return Vec::new();
         }
 
@@ -1289,22 +1298,20 @@ impl CatalogState {
         drop(filtered);
 
         let visible_ids: HashSet<u64> = visible_items.iter().map(|(id, _)| *id).collect();
-        self.visible_album_ids = visible_ids.clone();
-        self.albums_fetch_generation.fetch_add(1, Ordering::SeqCst);
+        self.visible_album_ids = visible_ids;
+        self.update_shared_needed_album_ids();
 
-        // 1. Evict off-screen covers to keep memory bounded (single atlas layer budget)
-        let selected_id = self.selected_album.as_ref().map(|a| a.id);
-        self.album_covers
-            .retain(|id, _| visible_ids.contains(id) || selected_id == Some(*id));
-
-        // Clean in_flight set for evicted items
-        self.in_flight_covers.retain(|id| visible_ids.contains(id));
+        // 1. Evict off-screen covers to keep memory bounded
+        if let Ok(needed) = self.shared_needed_album_ids.read() {
+            self.album_covers.retain(|id, _| needed.contains(id));
+        }
 
         // 2. Collect visible albums that need cover fetch at crisp 320x320 resolution
         let mut missing_covers = Vec::new();
         for (album_id, cover_url) in visible_items {
             if !self.album_covers.contains_key(&album_id)
                 && !self.in_flight_covers.contains(&album_id)
+                && !self.failed_album_covers.contains(&album_id)
             {
                 if let Some(url) = cover_url {
                     self.in_flight_covers.insert(album_id);
@@ -1316,9 +1323,39 @@ impl CatalogState {
         missing_covers
     }
 
+    pub fn is_album_cover_needed(&self, album_id: u64) -> bool {
+        if self.visible_album_ids.contains(&album_id) {
+            return true;
+        }
+        if self.selected_album.as_ref().map(|a| a.id) == Some(album_id) {
+            return true;
+        }
+        if self.selected_artist.is_some() && self.artist_albums.iter().any(|a| a.id == album_id) {
+            return true;
+        }
+        false
+    }
+
+    pub fn update_shared_needed_album_ids(&self) {
+        if let Ok(mut lock) = self.shared_needed_album_ids.write() {
+            lock.clear();
+            lock.extend(&self.visible_album_ids);
+            if let Some(ref selected) = self.selected_album {
+                lock.insert(selected.id);
+            }
+            if self.selected_artist.is_some() {
+                for a in &self.artist_albums {
+                    lock.insert(a.id);
+                }
+            }
+        }
+    }
+
     pub fn select_album(&mut self, album: Album) {
         self.close_artist_detail();
         self.selected_album = Some(album);
+        self.albums_scroll_y = 0.0;
+        self.update_shared_needed_album_ids();
         self.album_tracks.clear();
         self.album_tracks_sort = None;
         self.is_loading_album_tracks = true;
@@ -1327,6 +1364,8 @@ impl CatalogState {
 
     pub fn close_album_detail(&mut self) {
         self.selected_album = None;
+        self.albums_scroll_y = 0.0;
+        self.update_shared_needed_album_ids();
         self.album_tracks.clear();
         self.album_tracks_sort = None;
         self.is_loading_album_tracks = false;
@@ -1361,6 +1400,7 @@ impl CatalogState {
             self.total_favorite_artists = self.favorite_artists.len() as u64;
         }
         self.artists_scroll_y = 0.0;
+        self.failed_artist_covers.clear();
         self.is_loading_artists = false;
         self.is_loading_more_artists = false;
         self.error_message = None;
@@ -1402,9 +1442,11 @@ impl CatalogState {
 
         let filtered = self.display_favorite_artists();
         if filtered.is_empty() {
-            let selected_id = self.selected_artist.as_ref().map(|a| a.id);
-            self.artist_covers.retain(|id, _| selected_id == Some(*id));
-            self.in_flight_artist_covers.clear();
+            self.visible_artist_ids.clear();
+            self.update_shared_needed_artist_ids();
+            if let Ok(needed) = self.shared_needed_artist_ids.read() {
+                self.artist_covers.retain(|id, _| needed.contains(id));
+            }
             return Vec::new();
         }
 
@@ -1436,19 +1478,18 @@ impl CatalogState {
         drop(filtered);
 
         let visible_ids: HashSet<u64> = visible_items.iter().map(|(id, _)| *id).collect();
-        self.visible_artist_ids = visible_ids.clone();
-        self.artists_fetch_generation.fetch_add(1, Ordering::SeqCst);
-        let selected_id = self.selected_artist.as_ref().map(|a| a.id);
+        self.visible_artist_ids = visible_ids;
+        self.update_shared_needed_artist_ids();
 
-        self.artist_covers
-            .retain(|id, _| visible_ids.contains(id) || selected_id == Some(*id));
-        self.in_flight_artist_covers
-            .retain(|id| visible_ids.contains(id));
+        if let Ok(needed) = self.shared_needed_artist_ids.read() {
+            self.artist_covers.retain(|id, _| needed.contains(id));
+        }
 
         let mut missing_covers = Vec::new();
         for (artist_id, pic_url) in visible_items {
             if !self.artist_covers.contains_key(&artist_id)
                 && !self.in_flight_artist_covers.contains(&artist_id)
+                && !self.failed_artist_covers.contains(&artist_id)
             {
                 if let Some(url) = pic_url {
                     self.in_flight_artist_covers.insert(artist_id);
@@ -1460,9 +1501,31 @@ impl CatalogState {
         missing_covers
     }
 
+    pub fn is_artist_cover_needed(&self, artist_id: u64) -> bool {
+        if self.visible_artist_ids.contains(&artist_id) {
+            return true;
+        }
+        if self.selected_artist.as_ref().map(|a| a.id) == Some(artist_id) {
+            return true;
+        }
+        false
+    }
+
+    pub fn update_shared_needed_artist_ids(&self) {
+        if let Ok(mut lock) = self.shared_needed_artist_ids.write() {
+            lock.clear();
+            lock.extend(&self.visible_artist_ids);
+            if let Some(ref selected) = self.selected_artist {
+                lock.insert(selected.id);
+            }
+        }
+    }
+
     pub fn select_artist(&mut self, artist: Artist) {
         self.close_album_detail();
         self.selected_artist = Some(artist);
+        self.artists_scroll_y = 0.0;
+        self.update_shared_needed_artist_ids();
         self.artist_bio = None;
         self.artist_top_tracks.clear();
         self.artist_top_tracks_expanded = false;
@@ -1474,6 +1537,9 @@ impl CatalogState {
 
     pub fn close_artist_detail(&mut self) {
         self.selected_artist = None;
+        self.artists_scroll_y = 0.0;
+        self.update_shared_needed_artist_ids();
+        self.update_shared_needed_album_ids();
         self.artist_bio = None;
         self.artist_top_tracks.clear();
         self.artist_top_tracks_expanded = false;
@@ -1497,6 +1563,7 @@ impl CatalogState {
         self.artist_albums = albums;
         self.is_loading_artist_profile = false;
         self.error_message = None;
+        self.update_shared_needed_album_ids();
 
         // If the default/active filter has 0 items, gracefully switch to a category with items
         if !self.artist_albums.is_empty()
@@ -1846,12 +1913,17 @@ impl CatalogState {
     pub fn set_collection_playlists(&mut self, items: Vec<PlaylistItem>) {
         self.total_collection_playlists = items.len() as u64;
         self.collection_playlists = items;
+        self.playlists_scroll_y = 0.0;
+        self.failed_playlist_covers.clear();
+        self.update_shared_needed_playlist_uuids();
         self.is_loading_playlists = false;
         self.error_message = None;
     }
 
     pub fn set_folder_items(&mut self, items: Vec<PlaylistItem>) {
         self.folder_items = items;
+        self.playlists_scroll_y = 0.0;
+        self.update_shared_needed_playlist_uuids();
         self.is_loading_folder_items = false;
         self.error_message = None;
     }
@@ -1864,6 +1936,8 @@ impl CatalogState {
 
     pub fn select_playlist(&mut self, playlist: Playlist) {
         self.selected_playlist = Some(playlist);
+        self.playlists_scroll_y = 0.0;
+        self.update_shared_needed_playlist_uuids();
         self.playlist_tracks.clear();
         self.playlist_tracks_sort = None;
         self.playlist_track_search_query.clear();
@@ -1873,6 +1947,8 @@ impl CatalogState {
 
     pub fn close_playlist_detail(&mut self) {
         self.selected_playlist = None;
+        self.playlists_scroll_y = 0.0;
+        self.update_shared_needed_playlist_uuids();
         self.playlist_tracks.clear();
         self.playlist_tracks_sort = None;
         self.playlist_track_search_query.clear();
@@ -1881,6 +1957,8 @@ impl CatalogState {
 
     pub fn select_folder(&mut self, folder: Folder) {
         self.selected_folder = Some(folder);
+        self.playlists_scroll_y = 0.0;
+        self.update_shared_needed_playlist_uuids();
         self.folder_items.clear();
         self.is_loading_folder_items = true;
         self.error_message = None;
@@ -1888,6 +1966,8 @@ impl CatalogState {
 
     pub fn close_folder_detail(&mut self) {
         self.selected_folder = None;
+        self.playlists_scroll_y = 0.0;
+        self.update_shared_needed_playlist_uuids();
         self.folder_items.clear();
         self.is_loading_folder_items = false;
     }
@@ -1934,10 +2014,11 @@ impl CatalogState {
         };
 
         if items.is_empty() {
-            let selected_uuid = self.selected_playlist.as_ref().map(|p| p.uuid.clone());
-            self.playlist_covers
-                .retain(|uuid, _| selected_uuid.as_ref() == Some(uuid));
-            self.in_flight_playlist_covers.clear();
+            self.visible_playlist_uuids.clear();
+            self.update_shared_needed_playlist_uuids();
+            if let Ok(needed) = self.shared_needed_playlist_uuids.read() {
+                self.playlist_covers.retain(|uuid, _| needed.contains(uuid));
+            }
             return Vec::new();
         }
 
@@ -1971,19 +2052,18 @@ impl CatalogState {
         };
 
         let visible_ids: HashSet<String> = visible_items.iter().map(|(id, _)| id.clone()).collect();
-        self.visible_playlist_uuids = visible_ids.clone();
-        self.playlists_fetch_generation
-            .fetch_add(1, Ordering::SeqCst);
-        let selected_uuid = self.selected_playlist.as_ref().map(|p| p.uuid.clone());
-        self.playlist_covers
-            .retain(|id, _| visible_ids.contains(id) || selected_uuid.as_ref() == Some(id));
-        self.in_flight_playlist_covers
-            .retain(|id| visible_ids.contains(id));
+        self.visible_playlist_uuids = visible_ids;
+        self.update_shared_needed_playlist_uuids();
+
+        if let Ok(needed) = self.shared_needed_playlist_uuids.read() {
+            self.playlist_covers.retain(|id, _| needed.contains(id));
+        }
 
         let mut missing_covers = Vec::new();
         for (uuid, cover_url) in visible_items {
             if !self.playlist_covers.contains_key(&uuid)
                 && !self.in_flight_playlist_covers.contains(&uuid)
+                && !self.failed_playlist_covers.contains(&uuid)
             {
                 if let Some(url) = cover_url {
                     self.in_flight_playlist_covers.insert(uuid.clone());
@@ -1993,6 +2073,26 @@ impl CatalogState {
         }
 
         missing_covers
+    }
+
+    pub fn is_playlist_cover_needed(&self, uuid: &str) -> bool {
+        if self.visible_playlist_uuids.contains(uuid) {
+            return true;
+        }
+        if self.selected_playlist.as_ref().map(|p| p.uuid.as_str()) == Some(uuid) {
+            return true;
+        }
+        false
+    }
+
+    pub fn update_shared_needed_playlist_uuids(&self) {
+        if let Ok(mut lock) = self.shared_needed_playlist_uuids.write() {
+            lock.clear();
+            lock.extend(self.visible_playlist_uuids.iter().cloned());
+            if let Some(ref selected) = self.selected_playlist {
+                lock.insert(selected.uuid.clone());
+            }
+        }
     }
 }
 
@@ -2400,11 +2500,12 @@ mod tests {
         assert!(!missing.is_empty());
         // Should request top albums
         assert!(missing.iter().any(|(id, _)| *id == 1));
-        assert_eq!(state.albums_fetch_generation.load(Ordering::SeqCst), 1);
+        assert!(state.shared_needed_album_ids.read().unwrap().contains(&1));
         assert!(state.visible_album_ids.contains(&1));
 
         // Simulate loaded handles for visible items
         for (id, _) in &missing {
+            state.in_flight_covers.remove(id);
             // Using 1x1 dummy rgba handle
             let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
             state.album_covers.insert(*id, handle);
@@ -2416,7 +2517,7 @@ mod tests {
         state.albums_scroll_y = 4000.0;
         let missing_lower = state.sync_visible_album_covers();
         assert!(!missing_lower.is_empty());
-        assert_eq!(state.albums_fetch_generation.load(Ordering::SeqCst), 2);
+        assert!(!state.shared_needed_album_ids.read().unwrap().contains(&1));
         assert!(!state.visible_album_ids.contains(&1));
 
         // Crucial test: album 1 (top of page) must have been evicted from album_covers!
@@ -2428,7 +2529,7 @@ mod tests {
         let missing_top_again = state.sync_visible_album_covers();
         // Album 1 must be requested again
         assert!(missing_top_again.iter().any(|(id, _)| *id == 1));
-        assert_eq!(state.albums_fetch_generation.load(Ordering::SeqCst), 3);
+        assert!(state.shared_needed_album_ids.read().unwrap().contains(&1));
         assert!(state.visible_album_ids.contains(&1));
     }
 
@@ -3348,8 +3449,6 @@ mod tests {
 
     #[test]
     fn test_compact_search_indexing_and_multi_word_query() {
-        use std::sync::Arc;
-
         let mut state = CatalogState::default();
 
         let track1 = CompactTrack {
@@ -3424,8 +3523,6 @@ mod tests {
 
     #[test]
     fn test_display_tracks_paginated_to_compact_transition() {
-        use std::sync::Arc;
-
         let mut state = CatalogState::default();
 
         let full_track = Track {
@@ -3494,8 +3591,6 @@ mod tests {
 
     #[test]
     fn test_compact_album_and_artist_search() {
-        use std::sync::Arc;
-
         let mut state = CatalogState::default();
 
         let album = CompactAlbum {
@@ -3528,8 +3623,6 @@ mod tests {
 
     #[test]
     fn test_compact_models_to_full_conversion() {
-        use std::sync::Arc;
-
         let compact = CompactTrack {
             id: 777,
             title: Arc::from("Strobe"),
@@ -3794,5 +3887,121 @@ mod tests {
         state.close_track_context_menu();
         assert!(!state.has_active_overlay());
         assert!(!state.is_track_context_menu_open(42));
+    }
+
+    #[test]
+    fn test_overlapping_scroll_preserves_in_flight_and_needed_ids() {
+        let mut state = CatalogState::new();
+        state.window_width = 1280.0;
+        state.albums_viewport_height = 800.0;
+
+        let dummy_albums: Vec<Album> = (1..=50)
+            .map(|i| Album {
+                id: i,
+                title: format!("Album {i}"),
+                cover: Some(format!("hash_{i}")),
+                artist: None,
+                artists: vec![],
+                release_date: None,
+                number_of_tracks: None,
+                duration: None,
+                audio_quality: None,
+                media_metadata: None,
+                explicit: false,
+                album_type: None,
+            })
+            .collect();
+
+        state.set_albums_page(PaginatedPage {
+            items: dummy_albums,
+            offset: 0,
+            limit: 50,
+            total: 50,
+        });
+
+        // 1. Initial viewport fetch
+        let missing1 = state.sync_visible_album_covers();
+        assert!(missing1.iter().any(|(id, _)| *id == 5));
+        assert!(state.in_flight_covers.contains(&5));
+        assert!(state.shared_needed_album_ids.read().unwrap().contains(&5));
+
+        // 2. Minor scroll by 50px (album 5 is still visible)
+        state.albums_scroll_y = 50.0;
+        let missing2 = state.sync_visible_album_covers();
+        // Album 5 is in-flight, so it shouldn't be duplicated in missing2
+        assert!(!missing2.iter().any(|(id, _)| *id == 5));
+        // Album 5 MUST remain in in_flight_covers AND in shared_needed_album_ids
+        assert!(state.in_flight_covers.contains(&5));
+        assert!(state.shared_needed_album_ids.read().unwrap().contains(&5));
+    }
+
+    #[test]
+    fn test_artist_discography_albums_marked_as_needed() {
+        let mut state = CatalogState::new();
+        let artist = Artist {
+            id: 100,
+            name: "Test Artist".into(),
+            picture: None,
+        };
+        state.select_artist(artist);
+
+        let discog_album = Album {
+            id: 999,
+            title: "Discography Album".into(),
+            cover: Some("cover_999".into()),
+            artist: None,
+            artists: vec![],
+            release_date: None,
+            number_of_tracks: None,
+            duration: None,
+            audio_quality: None,
+            media_metadata: None,
+            explicit: false,
+            album_type: None,
+        };
+
+        state.set_artist_profile(None, vec![], vec![discog_album]);
+
+        assert!(state.is_album_cover_needed(999));
+        assert!(state.shared_needed_album_ids.read().unwrap().contains(&999));
+    }
+
+    #[test]
+    fn test_scroll_y_reset_on_detail_and_folder_transitions() {
+        let mut state = CatalogState::new();
+        state.albums_scroll_y = 500.0;
+        state.select_album(Album {
+            id: 1,
+            title: "Album".into(),
+            cover: None,
+            artist: None,
+            artists: vec![],
+            release_date: None,
+            number_of_tracks: None,
+            duration: None,
+            audio_quality: None,
+            media_metadata: None,
+            explicit: false,
+            album_type: None,
+        });
+        assert_eq!(state.albums_scroll_y, 0.0);
+
+        state.albums_scroll_y = 300.0;
+        state.close_album_detail();
+        assert_eq!(state.albums_scroll_y, 0.0);
+
+        state.playlists_scroll_y = 400.0;
+        state.select_folder(Folder {
+            id: "folder_1".into(),
+            name: "Folder".into(),
+            total_number_of_items: 0,
+            created_at: None,
+            last_modified_at: None,
+        });
+        assert_eq!(state.playlists_scroll_y, 0.0);
+
+        state.playlists_scroll_y = 200.0;
+        state.close_folder_detail();
+        assert_eq!(state.playlists_scroll_y, 0.0);
     }
 }

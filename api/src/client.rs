@@ -21,6 +21,42 @@ use crate::models::track::{
     PlaybackStream, SearchResult, Track,
 };
 
+type CompactArtistTuple = (Option<u64>, Arc<str>, Arc<str>, Vec<(u64, Arc<str>)>);
+
+fn intern_compact_artists(
+    primary: Option<(u64, String)>,
+    list: Vec<(u64, String)>,
+    pool: &mut HashMap<String, Arc<str>>,
+) -> CompactArtistTuple {
+    let mut intern = |name: String| -> Arc<str> {
+        pool.entry(name)
+            .or_insert_with_key(|k| Arc::from(k.as_str()))
+            .clone()
+    };
+
+    let primary_pair = primary.or_else(|| list.first().cloned());
+    let artist_id = primary_pair.as_ref().map(|(id, _)| *id);
+    let artist_name = primary_pair
+        .map(|(_, name)| intern(name))
+        .unwrap_or_else(|| Arc::from("Unknown Artist"));
+
+    if list.len() > 1 {
+        let mut artists = Vec::with_capacity(list.len());
+        let mut joined = String::new();
+        for (idx, (id, name)) in list.into_iter().enumerate() {
+            if idx > 0 {
+                joined.push_str(", ");
+            }
+            joined.push_str(&name);
+            artists.push((id, intern(name)));
+        }
+        let artists_display = intern(joined);
+        (artist_id, artist_name, artists_display, artists)
+    } else {
+        (artist_id, artist_name.clone(), artist_name, Vec::new())
+    }
+}
+
 /// Primary client for interacting with the Tidal API and authentication services.
 #[derive(Debug, Clone)]
 pub struct TidalClient {
@@ -390,16 +426,16 @@ impl TidalClient {
             .map(|res| res.items)
     }
 
-    /// Search tracks with offset pagination.
-    pub async fn search_tracks_page(
+    async fn search_category_page<T: serde::de::DeserializeOwned>(
         &self,
+        category: &str,
         query: &str,
         limit: u32,
         offset: u32,
-    ) -> Result<SearchResult<Track>, ApiError> {
+    ) -> Result<SearchResult<T>, ApiError> {
         let (_, country, _) = self.auth_context().await?;
         let url = format!(
-            "{}/search/tracks",
+            "{}/search/{category}",
             self.config.api_base_url.trim_end_matches('/')
         );
         let limit_str = limit.to_string();
@@ -418,11 +454,22 @@ impl TidalClient {
         let status = resp.status();
         let body = resp.text().await?;
         if status.is_success() {
-            let res: SearchResult<Track> = serde_json::from_str(&body)?;
+            let res: SearchResult<T> = serde_json::from_str(&body)?;
             Ok(res)
         } else {
             Err(ApiError::from_http_response(status.as_u16(), body))
         }
+    }
+
+    /// Search tracks with offset pagination.
+    pub async fn search_tracks_page(
+        &self,
+        query: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<SearchResult<Track>, ApiError> {
+        self.search_category_page("tracks", query, limit, offset)
+            .await
     }
 
     /// Search albums with offset pagination.
@@ -432,32 +479,8 @@ impl TidalClient {
         limit: u32,
         offset: u32,
     ) -> Result<SearchResult<Album>, ApiError> {
-        let (_, country, _) = self.auth_context().await?;
-        let url = format!(
-            "{}/search/albums",
-            self.config.api_base_url.trim_end_matches('/')
-        );
-        let limit_str = limit.to_string();
-        let offset_str = offset.to_string();
-
-        let mut query_params = vec![
-            ("query", query),
-            ("limit", limit_str.as_str()),
-            ("offset", offset_str.as_str()),
-        ];
-        if let Some(ref c) = country {
-            query_params.push(("countryCode", c.as_str()));
-        }
-
-        let resp = self.send_authenticated_get(&url, &query_params).await?;
-        let status = resp.status();
-        let body = resp.text().await?;
-        if status.is_success() {
-            let res: SearchResult<Album> = serde_json::from_str(&body)?;
-            Ok(res)
-        } else {
-            Err(ApiError::from_http_response(status.as_u16(), body))
-        }
+        self.search_category_page("albums", query, limit, offset)
+            .await
     }
 
     /// Search artists with offset pagination.
@@ -467,32 +490,8 @@ impl TidalClient {
         limit: u32,
         offset: u32,
     ) -> Result<SearchResult<Artist>, ApiError> {
-        let (_, country, _) = self.auth_context().await?;
-        let url = format!(
-            "{}/search/artists",
-            self.config.api_base_url.trim_end_matches('/')
-        );
-        let limit_str = limit.to_string();
-        let offset_str = offset.to_string();
-
-        let mut query_params = vec![
-            ("query", query),
-            ("limit", limit_str.as_str()),
-            ("offset", offset_str.as_str()),
-        ];
-        if let Some(ref c) = country {
-            query_params.push(("countryCode", c.as_str()));
-        }
-
-        let resp = self.send_authenticated_get(&url, &query_params).await?;
-        let status = resp.status();
-        let body = resp.text().await?;
-        if status.is_success() {
-            let res: SearchResult<Artist> = serde_json::from_str(&body)?;
-            Ok(res)
-        } else {
-            Err(ApiError::from_http_response(status.as_u16(), body))
-        }
+        self.search_category_page("artists", query, limit, offset)
+            .await
     }
 
     /// Search playlists with offset pagination.
@@ -502,32 +501,8 @@ impl TidalClient {
         limit: u32,
         offset: u32,
     ) -> Result<SearchResult<Playlist>, ApiError> {
-        let (_, country, _) = self.auth_context().await?;
-        let url = format!(
-            "{}/search/playlists",
-            self.config.api_base_url.trim_end_matches('/')
-        );
-        let limit_str = limit.to_string();
-        let offset_str = offset.to_string();
-
-        let mut query_params = vec![
-            ("query", query),
-            ("limit", limit_str.as_str()),
-            ("offset", offset_str.as_str()),
-        ];
-        if let Some(ref c) = country {
-            query_params.push(("countryCode", c.as_str()));
-        }
-
-        let resp = self.send_authenticated_get(&url, &query_params).await?;
-        let status = resp.status();
-        let body = resp.text().await?;
-        if status.is_success() {
-            let res: SearchResult<Playlist> = serde_json::from_str(&body)?;
-            Ok(res)
-        } else {
-            Err(ApiError::from_http_response(status.as_u16(), body))
-        }
+        self.search_category_page("playlists", query, limit, offset)
+            .await
     }
 
     /// Global multi-category search across tracks, albums, artists, and playlists.
@@ -663,6 +638,8 @@ impl TidalClient {
             #[serde(default)]
             artist: Option<CompactArtistData>,
             #[serde(default)]
+            artists: Vec<CompactArtistData>,
+            #[serde(default)]
             album: Option<CompactAlbumData>,
             #[serde(default)]
             audio_quality: Option<AudioQuality>,
@@ -725,16 +702,13 @@ impl TidalClient {
 
             for wrapper in parsed.items {
                 let item = wrapper.item;
-                let artist_id = item.artist.as_ref().map(|a| a.id);
-                let artist_name = item
-                    .artist
-                    .map(|a| {
-                        artist_pool
-                            .entry(a.name)
-                            .or_insert_with_key(|k| Arc::from(k.as_str()))
-                            .clone()
-                    })
-                    .unwrap_or_else(|| Arc::from("Unknown Artist"));
+                let artist_pairs: Vec<(u64, String)> =
+                    item.artists.into_iter().map(|a| (a.id, a.name)).collect();
+                let (artist_id, artist_name, artists_display, artists) = intern_compact_artists(
+                    item.artist.map(|a| (a.id, a.name)),
+                    artist_pairs,
+                    &mut artist_pool,
+                );
 
                 let album_id = item.album.as_ref().map(|a| a.id);
                 let album_cover = item
@@ -756,7 +730,7 @@ impl TidalClient {
                 let title: Arc<str> = Arc::from(item.title.as_str());
 
                 let search_key: Arc<str> = Arc::from(
-                    format!("{} {} {}", title, artist_name, album_title)
+                    format!("{} {} {}", title, artists_display, album_title)
                         .to_lowercase()
                         .as_str(),
                 );
@@ -767,6 +741,8 @@ impl TidalClient {
                     duration: item.duration,
                     artist_id,
                     artist_name,
+                    artists_display,
+                    artists,
                     album_id,
                     album_title,
                     album_cover,
@@ -940,6 +916,8 @@ impl TidalClient {
             #[serde(default)]
             artist: Option<CompactAlbumArtistData>,
             #[serde(default)]
+            artists: Vec<CompactAlbumArtistData>,
+            #[serde(default)]
             release_date: Option<String>,
         }
 
@@ -988,16 +966,13 @@ impl TidalClient {
 
             for wrapper in parsed.items {
                 let item = wrapper.item;
-                let artist_id = item.artist.as_ref().map(|a| a.id);
-                let artist_name = item
-                    .artist
-                    .map(|a| {
-                        artist_pool
-                            .entry(a.name)
-                            .or_insert_with_key(|k| Arc::from(k.as_str()))
-                            .clone()
-                    })
-                    .unwrap_or_else(|| Arc::from("Unknown Artist"));
+                let artist_pairs: Vec<(u64, String)> =
+                    item.artists.into_iter().map(|a| (a.id, a.name)).collect();
+                let (artist_id, artist_name, artists_display, artists) = intern_compact_artists(
+                    item.artist.map(|a| (a.id, a.name)),
+                    artist_pairs,
+                    &mut artist_pool,
+                );
 
                 let cover = item.cover.map(|c| Arc::from(c.as_str()));
                 let release_year = item
@@ -1011,7 +986,7 @@ impl TidalClient {
                     format!(
                         "{} {} {}",
                         title,
-                        artist_name,
+                        artists_display,
                         release_year.as_deref().unwrap_or("")
                     )
                     .to_lowercase()
@@ -1023,6 +998,8 @@ impl TidalClient {
                     title,
                     artist_id,
                     artist_name,
+                    artists_display,
+                    artists,
                     cover,
                     release_year,
                     search_key,
@@ -1436,6 +1413,30 @@ impl TidalClient {
         Ok(all_artists)
     }
 
+    /// Retrieve metadata (including picture hash) for a single artist by ID.
+    pub async fn get_artist(&self, artist_id: u64) -> Result<Artist, ApiError> {
+        let (_, country, _) = self.auth_context().await?;
+        let url = format!(
+            "{}/artists/{}",
+            self.config.api_base_url.trim_end_matches('/'),
+            artist_id
+        );
+        let mut query_params = Vec::new();
+        if let Some(ref c) = country {
+            query_params.push(("countryCode", c.as_str()));
+        }
+
+        let resp = self.send_authenticated_get(&url, &query_params).await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if status.is_success() {
+            let artist: Artist = serde_json::from_str(&body)?;
+            Ok(artist)
+        } else {
+            Err(ApiError::from_http_response(status.as_u16(), body))
+        }
+    }
+
     /// Retrieve biography text for an artist. Returns Ok(None) if not found or 404.
     pub async fn get_artist_bio(&self, artist_id: u64) -> Result<Option<String>, ApiError> {
         let (_, country, _) = self.auth_context().await?;
@@ -1828,6 +1829,131 @@ impl TidalClient {
 
         let playlist: Playlist = serde_json::from_str(&body)?;
         Ok(playlist)
+    }
+
+    /// Retrieve all playlists owned/editable by the authenticated user.
+    pub async fn get_user_playlists(&self) -> Result<Vec<Playlist>, ApiError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct UserPlaylistsPayload {
+            pub items: Vec<Playlist>,
+            pub total_number_of_items: u64,
+        }
+
+        let (_, country, user_id) = self.auth_context().await?;
+        let user_id = user_id.ok_or(ApiError::Unauthorized)?;
+        let base = self.config.api_base_url.trim_end_matches('/');
+        let url = format!("{base}/users/{user_id}/playlists");
+
+        let mut all_playlists = Vec::new();
+        let mut offset = 0u32;
+        let limit = 50u32;
+
+        loop {
+            let offset_str = offset.to_string();
+            let limit_str = limit.to_string();
+            let mut query_params = vec![
+                ("limit", limit_str.as_str()),
+                ("offset", offset_str.as_str()),
+                ("order", "DATE"),
+                ("orderDirection", "DESC"),
+            ];
+            if let Some(ref c) = country {
+                query_params.push(("countryCode", c.as_str()));
+            }
+
+            let resp = self.send_authenticated_get(&url, &query_params).await?;
+            let status = resp.status();
+            let body = resp.text().await?;
+            if !status.is_success() {
+                return Err(ApiError::from_http_response(status.as_u16(), body));
+            }
+
+            let payload: UserPlaylistsPayload = serde_json::from_str(&body)?;
+            let total = payload.total_number_of_items;
+            let count = payload.items.len();
+            all_playlists.extend(payload.items);
+
+            offset += count as u32;
+            if count == 0 || (offset as u64) >= total {
+                break;
+            }
+        }
+
+        Ok(all_playlists)
+    }
+
+    /// Add a track to a playlist using Tidal's optimistic concurrency `ETag` (`If-None-Match`).
+    ///
+    /// When `allow_duplicates` is `false` (`onDupes=FAIL`), returns
+    /// [`ApiError::DuplicatePlaylistTrack`] if the server reports the track already exists.
+    pub async fn add_track_to_playlist(
+        &self,
+        playlist_uuid: &str,
+        track_id: u64,
+        allow_duplicates: bool,
+    ) -> Result<(), ApiError> {
+        let (token, country, _) = self.auth_context().await?;
+        let base = self.config.api_base_url.trim_end_matches('/');
+
+        let meta_url = format!("{base}/playlists/{playlist_uuid}");
+        let mut meta_query = Vec::new();
+        if let Some(ref c) = country {
+            meta_query.push(("countryCode", c.as_str()));
+        }
+        let meta_resp = self.send_authenticated_get(&meta_url, &meta_query).await?;
+        let meta_status = meta_resp.status();
+        let etag = meta_resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        if !meta_status.is_success() {
+            let meta_body = meta_resp.text().await?;
+            return Err(ApiError::from_http_response(
+                meta_status.as_u16(),
+                meta_body,
+            ));
+        }
+
+        let mut items_url = format!("{base}/playlists/{playlist_uuid}/items");
+        if let Some(ref c) = country {
+            items_url.push_str(&format!("?countryCode={c}"));
+        }
+
+        let track_id_str = track_id.to_string();
+        let on_dupes = if allow_duplicates { "ADD" } else { "FAIL" };
+        let form_params = [("trackIds", track_id_str.as_str()), ("onDupes", on_dupes)];
+
+        let mut req = self
+            .http
+            .post(&items_url)
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+            .form(&form_params);
+
+        if let Some(etag_val) = etag {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag_val);
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+
+        if !status.is_success() {
+            let status_code = status.as_u16();
+            if !allow_duplicates && status_code == 409 {
+                return Err(ApiError::DuplicatePlaylistTrack);
+            }
+            if !allow_duplicates
+                && status_code == 412
+                && body.to_ascii_lowercase().contains("duplicate")
+            {
+                return Err(ApiError::DuplicatePlaylistTrack);
+            }
+            return Err(ApiError::from_http_response(status_code, body));
+        }
+
+        Ok(())
     }
 
     /// Create a new folder.

@@ -25,22 +25,27 @@ pub fn text_shaping(s: &str) -> iced::widget::text::Shaping {
 /// Truncates text with trailing ellipsis (`...`) so it fits within `max_width_px`.
 /// Uses monospace character width metrics (ASCII/Cyrillic: ~0.65 * font_size, CJK: ~1.15 * font_size)
 /// and substitutes non-breaking spaces (\u{00A0}) so text rendering engines never break words across lines.
+/// Estimate rendered monospace pixel width using the same heuristic as [`truncate_text`].
+pub fn estimate_text_width(text: &str, font_size: f32) -> f32 {
+    let ascii_char_w = 0.65 * font_size;
+    let cjk_char_w = 1.15 * font_size;
+    text.chars()
+        .map(|c| {
+            if c as u32 > 0x2E80 {
+                cjk_char_w
+            } else {
+                ascii_char_w
+            }
+        })
+        .sum()
+}
+
 pub fn truncate_text(text: &str, max_width_px: f32, font_size: f32) -> String {
     let ascii_char_w = 0.65 * font_size;
     let cjk_char_w = 1.15 * font_size;
     let ellipsis_w = 3.0 * ascii_char_w;
 
-    let mut current_w = 0.0;
-    for c in text.chars() {
-        let w = if c as u32 > 0x2E80 {
-            cjk_char_w
-        } else {
-            ascii_char_w
-        };
-        current_w += w;
-    }
-
-    if current_w <= max_width_px {
+    if estimate_text_width(text, font_size) <= max_width_px {
         return text.replace(' ', "\u{00A0}");
     }
 
@@ -1169,6 +1174,25 @@ pub fn card_quick_play_button(_theme: &iced::Theme, status: button::Status) -> b
             offset: iced::Vector::new(0.0, 2.0),
             blur_radius: 6.0,
         },
+    }
+}
+
+/// Technical brutalist floating frame for hover image preview tooltips.
+/// Pass `radius = 0.0` for sharp album squares or `size / 2.0` for circular artist portraits.
+pub fn preview_tooltip_container(radius: f32) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Background::Color(COLOR_SURFACE_PANEL)),
+        border: Border {
+            color: COLOR_BORDER_MEDIUM,
+            width: 1.0,
+            radius: radius.into(),
+        },
+        shadow: iced::Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.85),
+            offset: iced::Vector::new(0.0, 4.0),
+            blur_radius: 12.0,
+        },
+        text_color: Some(COLOR_TEXT_PRIMARY),
     }
 }
 

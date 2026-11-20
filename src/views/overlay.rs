@@ -19,13 +19,16 @@ pub enum OverlayPlacement {
     /// Positions the overlay content at an absolute cursor point, clamped within viewport bounds
     /// (used for right-click context menus).
     AtPoint(Point),
+    /// Positions the overlay content immediately above an anchor point (used for bottom-bar popups).
+    AbovePoint(Point),
     /// Positions the overlay content at fixed offsets from the top-left (used for anchored dropdowns).
     TopLeft { left: f32, top: f32 },
     /// Positions the overlay content at fixed offsets from the top-right (used for toolbar dropdowns).
     TopRight { top: f32, right: f32 },
 }
 
-/// A layer host widget that displays a floating overlay on top of a base element.
+/// A layer host widget that displays a floating overlay (and an optional anchored submenu)
+/// on top of a base element.
 ///
 /// Ensures complete isolation between the layers:
 /// - Base layer is drawn with `mouse::Cursor::Unavailable`, preventing any background hover state.
@@ -35,6 +38,8 @@ pub enum OverlayPlacement {
 pub struct OverlayHost<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer> {
     base: Element<'a, Message, Theme, Renderer>,
     overlay: Element<'a, Message, Theme, Renderer>,
+    submenu: Option<Element<'a, Message, Theme, Renderer>>,
+    submenu_y_offset: f32,
     placement: OverlayPlacement,
     backdrop_color: Option<Color>,
     on_close: Option<Message>,
@@ -52,10 +57,23 @@ impl<'a, Message, Theme, Renderer> OverlayHost<'a, Message, Theme, Renderer> {
         Self {
             base: base.into(),
             overlay: overlay.into(),
+            submenu: None,
+            submenu_y_offset: 0.0,
             placement,
             backdrop_color,
             on_close,
         }
+    }
+
+    /// Attaches an optional floating submenu anchored next to `overlay`.
+    pub fn with_submenu(
+        mut self,
+        submenu: Option<Element<'a, Message, Theme, Renderer>>,
+        y_offset: f32,
+    ) -> Self {
+        self.submenu = submenu;
+        self.submenu_y_offset = y_offset;
+        self
     }
 }
 
@@ -67,11 +85,19 @@ where
     Theme: 'a,
 {
     fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.base), Tree::new(&self.overlay)]
+        let mut children = vec![Tree::new(&self.base), Tree::new(&self.overlay)];
+        if let Some(ref submenu) = self.submenu {
+            children.push(Tree::new(submenu));
+        }
+        children
     }
 
     fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(&[&self.base, &self.overlay]);
+        if let Some(ref submenu) = self.submenu {
+            tree.diff_children(&[&self.base, &self.overlay, submenu]);
+        } else {
+            tree.diff_children(&[&self.base, &self.overlay]);
+        }
     }
 
     fn size(&self) -> Size<Length> {
@@ -110,6 +136,13 @@ where
                 let y = pt.y.clamp(8.0, max_y);
                 (x, y)
             }
+            OverlayPlacement::AbovePoint(pt) => {
+                let max_x = (base_size.width - overlay_size.width - 8.0).max(8.0);
+                let max_y = (base_size.height - overlay_size.height - 8.0).max(8.0);
+                let x = pt.x.clamp(8.0, max_x);
+                let y = (pt.y - overlay_size.height - 6.0).clamp(8.0, max_y);
+                (x, y)
+            }
             OverlayPlacement::TopLeft { left, top } => {
                 let max_x = (base_size.width - overlay_size.width - 8.0).max(8.0);
                 let max_y = (base_size.height - overlay_size.height - 8.0).max(8.0);
@@ -126,8 +159,36 @@ where
         };
 
         let overlay_node = overlay_node.move_to(Point::new(x, y));
+        let mut nodes = vec![base_node, overlay_node];
 
-        layout::Node::with_children(base_size, vec![base_node, overlay_node])
+        if let Some(ref submenu) = self.submenu {
+            let sub_node =
+                submenu
+                    .as_widget()
+                    .layout(&mut tree.children[2], renderer, &overlay_limits);
+            let sub_size = sub_node.size();
+
+            // Place flush on the right edge (1px overlap removes any dead hover gap),
+            // flipping cleanly to the left side when near the right viewport margin.
+            let right_candidate = x + overlay_size.width - 1.0;
+            let sub_x = if right_candidate + sub_size.width <= base_size.width - 8.0 {
+                right_candidate
+            } else {
+                let left_candidate = x - sub_size.width + 1.0;
+                if left_candidate >= 8.0 {
+                    left_candidate
+                } else {
+                    (base_size.width - sub_size.width - 8.0).max(8.0)
+                }
+            };
+
+            let max_sub_y = (base_size.height - sub_size.height - 8.0).max(8.0);
+            let sub_y = (y + self.submenu_y_offset).clamp(8.0, max_sub_y);
+
+            nodes.push(sub_node.move_to(Point::new(sub_x, sub_y)));
+        }
+
+        layout::Node::with_children(base_size, nodes)
     }
 
     fn operate(
@@ -150,6 +211,11 @@ where
             renderer,
             operation,
         );
+        if let (Some(ref submenu), Some(sub_layout)) = (&self.submenu, layouts.next()) {
+            submenu
+                .as_widget()
+                .operate(&mut tree.children[2], sub_layout, renderer, operation);
+        }
     }
 
     fn on_event(
@@ -166,6 +232,7 @@ where
         let mut layouts = layout.children();
         let base_layout = layouts.next().unwrap();
         let overlay_layout = layouts.next().unwrap();
+        let sub_layout = layouts.next();
 
         // 1. Let base layer process CursorMoved with Cursor::Unavailable.
         // This ensures any MouseArea in the base layer that had is_hovered = true
@@ -195,7 +262,23 @@ where
             }
         }
 
-        // 3. Delegate to overlay child first
+        // 3. Delegate to submenu first when present, then main overlay
+        if let (Some(ref mut submenu), Some(sub_layout)) = (&mut self.submenu, sub_layout) {
+            let sub_status = submenu.as_widget_mut().on_event(
+                &mut tree.children[2],
+                event.clone(),
+                sub_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+            if sub_status == iced::advanced::graphics::core::event::Status::Captured {
+                return iced::advanced::graphics::core::event::Status::Captured;
+            }
+        }
+
         let status = self.overlay.as_widget_mut().on_event(
             &mut tree.children[1],
             event.clone(),
@@ -211,10 +294,11 @@ where
             return iced::advanced::graphics::core::event::Status::Captured;
         }
 
-        // 4. If event occurred inside the floating overlay content bounds,
+        // 4. If event occurred inside either floating overlay content bounds,
         // capture it (e.g., clicks on padding, labels, modal background)
         // so it does NOT dismiss the overlay or fall through to base layer!
-        if cursor.is_over(overlay_layout.bounds()) {
+        let over_submenu = sub_layout.is_some_and(|l| cursor.is_over(l.bounds()));
+        if cursor.is_over(overlay_layout.bounds()) || over_submenu {
             return iced::advanced::graphics::core::event::Status::Captured;
         }
 
@@ -248,6 +332,24 @@ where
         let mut layouts = layout.children();
         let _base_layout = layouts.next().unwrap();
         let overlay_layout = layouts.next().unwrap();
+        let sub_layout = layouts.next();
+
+        if let (Some(ref submenu), Some(sub_layout)) = (&self.submenu, sub_layout) {
+            if cursor.is_over(sub_layout.bounds()) {
+                let interaction = submenu.as_widget().mouse_interaction(
+                    &tree.children[2],
+                    sub_layout,
+                    cursor,
+                    viewport,
+                    renderer,
+                );
+                return if interaction == mouse::Interaction::None {
+                    mouse::Interaction::Idle
+                } else {
+                    interaction
+                };
+            }
+        }
 
         if cursor.is_over(overlay_layout.bounds()) {
             let interaction = self.overlay.as_widget().mouse_interaction(
@@ -285,6 +387,7 @@ where
         let mut layouts = layout.children();
         let base_layout = layouts.next().unwrap();
         let overlay_layout = layouts.next().unwrap();
+        let sub_layout = layouts.next();
 
         // 1. Draw base layer with UNAVAILABLE cursor!
         // This guarantees that zero background buttons, track rows, sidebar items,
@@ -324,6 +427,18 @@ where
                     cursor,
                     &clipped_viewport,
                 );
+
+                if let (Some(ref submenu), Some(sub_layout)) = (&self.submenu, sub_layout) {
+                    submenu.as_widget().draw(
+                        &tree.children[2],
+                        renderer,
+                        theme,
+                        style,
+                        sub_layout,
+                        cursor,
+                        &clipped_viewport,
+                    );
+                }
             });
         }
     }
@@ -338,12 +453,34 @@ where
         let mut layouts = layout.children();
         let _base_layout = layouts.next()?;
         let overlay_layout = layouts.next()?;
-        self.overlay.as_widget_mut().overlay(
-            &mut tree.children[1],
+        let sub_layout = layouts.next();
+
+        let (left, right) = tree.children.split_at_mut(2);
+        let overlay_tree = &mut left[1];
+        let mut group = Vec::new();
+
+        if let Some(main_overlay) = self.overlay.as_widget_mut().overlay(
+            overlay_tree,
             overlay_layout,
             renderer,
             translation,
-        )
+        ) {
+            group.push(main_overlay);
+        }
+
+        if let (Some(ref mut submenu), Some(sub_layout), Some(sub_tree)) =
+            (&mut self.submenu, sub_layout, right.first_mut())
+        {
+            if let Some(sub_overlay) =
+                submenu
+                    .as_widget_mut()
+                    .overlay(sub_tree, sub_layout, renderer, translation)
+            {
+                group.push(sub_overlay);
+            }
+        }
+
+        (!group.is_empty()).then(|| iced::advanced::overlay::Group::with_children(group).overlay())
     }
 }
 
@@ -393,4 +530,23 @@ pub fn overlay_dropdown<
     on_close: Message,
 ) -> Element<'a, Message, Theme, Renderer> {
     OverlayHost::new(base, menu, placement, None, Some(on_close)).into()
+}
+
+/// Helper to wrap a base view with a floating context menu and an optional adjacent submenu.
+pub fn overlay_context_menu<
+    'a,
+    Message: Clone + 'a,
+    Theme: 'a,
+    Renderer: iced::advanced::Renderer + 'a,
+>(
+    base: impl Into<Element<'a, Message, Theme, Renderer>>,
+    menu: impl Into<Element<'a, Message, Theme, Renderer>>,
+    submenu: Option<Element<'a, Message, Theme, Renderer>>,
+    placement: OverlayPlacement,
+    submenu_y_offset: f32,
+    on_close: Message,
+) -> Element<'a, Message, Theme, Renderer> {
+    OverlayHost::new(base, menu, placement, None, Some(on_close))
+        .with_submenu(submenu, submenu_y_offset)
+        .into()
 }

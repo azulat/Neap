@@ -32,6 +32,13 @@ pub enum CoverLoadOutcome {
 }
 
 #[derive(Debug, Clone)]
+pub enum AddToPlaylistOutcome {
+    Added,
+    Duplicate,
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
 pub enum Message {
     // Auth & Session
     CheckSavedSession,
@@ -68,8 +75,12 @@ pub enum Message {
         result: Result<(), String>,
     },
 
-    // Track Context Menu
+    // Track Context Menu & Playlist Additions
     OpenTrackContextMenu {
+        track: Track,
+        position: iced::Point,
+    },
+    OpenPlaybackTrackMenu {
         track: Track,
         position: iced::Point,
     },
@@ -78,6 +89,29 @@ pub enum Message {
     TrackContextMenuToggleCollection(Track),
     TrackContextMenuGoToAlbum(Track),
     TrackContextMenuGoToArtist(Track),
+    LoadUserPlaylists,
+    UserPlaylistsLoaded(Result<Vec<Playlist>, String>),
+    SetAddToPlaylistSubmenuOpen(bool),
+    ToggleAddToPlaylistSubmenu,
+    OpenAllPlaylistsModal(Track),
+    CloseAllPlaylistsModal,
+    AllPlaylistsModalSearchChanged(String),
+    PromptCreatePlaylistWithTrack(Track),
+    AddTrackToPlaylist {
+        playlist_uuid: String,
+        playlist_title: String,
+        track_id: u64,
+        allow_duplicates: bool,
+    },
+    TrackAddedToPlaylist {
+        playlist_uuid: String,
+        playlist_title: String,
+        track_id: u64,
+        outcome: AddToPlaylistOutcome,
+    },
+    ConfirmAddDuplicateTrack,
+    CloseDuplicateTrackModal,
+    ClearPlaylistActionFeedback(u64),
 
     // Search Index
     BuildSearchIndex,
@@ -223,11 +257,36 @@ pub enum Message {
     SearchClear,
     SearchSelectTab(SearchTab),
     SearchDebounceTick(u64),
-    SearchResultsLoaded(Result<SearchResultsPayload, String>),
+    SearchResultsLoaded {
+        request_id: u64,
+        append: bool,
+        result: Result<SearchResultsPayload, String>,
+    },
+    SearchScrolled(iced::widget::scrollable::Viewport),
+    SearchScrollDebounceTick(u64),
+
+    // Hover Preview Covers (Track Tables)
+    HoverAlbumPreview {
+        album_id: u64,
+        cover_url: String,
+    },
+    HoverArtistPreview {
+        artist_id: u64,
+        picture_url: Option<String>,
+    },
+    HoverAlbumCoverLoaded {
+        album_id: u64,
+        outcome: CoverLoadOutcome,
+    },
+    HoverArtistCoverLoaded {
+        artist_id: u64,
+        outcome: CoverLoadOutcome,
+    },
 
     // Window & Viewport
     WindowResized(f32, f32),
     WindowMoved(i32, i32),
+    WindowCloseRequested,
 
     // Transport & Playback Controls
     TogglePlayPause,
@@ -244,6 +303,7 @@ pub enum Message {
     StreamSwapped(Result<(), String>),
     StreamUrlResolved {
         track: Track,
+        start_position: Option<Duration>,
         result: Result<String, String>,
     },
     CoverImageLoaded {

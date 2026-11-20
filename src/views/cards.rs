@@ -123,7 +123,7 @@ pub fn view_collection_album_card<'a>(
     let title_max_w = (card_width - 46.0).max(40.0);
     let text_max_w = card_width - 20.0;
     let display_title = theme::truncate_text(album.title(), title_max_w, 13.0);
-    let display_artist = theme::truncate_text(album.artist_name(), text_max_w, 11.0);
+    let display_artist = theme::truncate_text(&album.artists_display(), text_max_w, 11.0);
 
     let maybe_dim = |c: iced::Color| {
         if is_dimmed {

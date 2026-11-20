@@ -106,7 +106,7 @@ pub fn view_sidebar<'a>(auth_state: &'a AuthState, current_tab: NavTab) -> Eleme
             .size(12)
             .font(theme::FONT_MONO)
             .color(theme::COLOR_TEXT_PRIMARY),
-        text(format!("ID: {user_id}"))
+        text(format!("User: {user_id}"))
             .size(10)
             .font(theme::FONT_MONO)
             .color(theme::COLOR_TEXT_MUTED),

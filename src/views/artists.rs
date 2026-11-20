@@ -211,13 +211,15 @@ pub fn view_artist_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
         }
     }
 
-    let scroll_view = scrollable(content_col)
-        .id(scrollable::Id::new(ARTISTS_SCROLLABLE_ID))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .direction(theme::slick_scrollable_direction())
-        .style(theme::slick_scrollable)
-        .on_scroll(Message::ArtistsScrolled);
+    let scroll_view = crate::views::smooth_scroll(
+        scrollable(content_col)
+            .id(scrollable::Id::new(ARTISTS_SCROLLABLE_ID))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .direction(theme::slick_scrollable_direction())
+            .style(theme::slick_scrollable)
+            .on_scroll(Message::ArtistsScrolled),
+    );
 
     let mut main_content = column![toolbar, scroll_view]
         .spacing(12)
@@ -327,7 +329,7 @@ pub fn view_artist_detail<'a>(
         };
 
     let mut artist_info = column![
-        text("ARTIST")
+        text("Artist")
             .size(11)
             .font(theme::FONT_MONO)
             .color(theme::COLOR_ACCENT_TEAL),
@@ -442,40 +444,30 @@ pub fn view_artist_detail<'a>(
                 let display_title = theme::truncate_text(&track.title, title_w, 12.0);
                 let display_album = theme::truncate_text(track.album_title(), album_w, 11.0);
 
-                let album_cell: Element<'a, Message> = if let Some(ref album) = track.album {
-                    let mut album_obj = album.clone();
-                    if album_obj.artist.is_none() {
-                        album_obj.artist = catalog
+                let album_obj = track.album.as_ref().map(|album| {
+                    let mut obj = album.clone();
+                    if obj.artist.is_none() {
+                        obj.artist = catalog
                             .selected_artist
                             .clone()
                             .or_else(|| track.artist.clone());
                     }
-                    if album_obj.artists.is_empty() {
+                    if obj.artists.is_empty() {
                         if let Some(ref a) = catalog.selected_artist {
-                            album_obj.artists = vec![a.clone()];
+                            obj.artists = vec![a.clone()];
                         } else {
-                            album_obj.artists = track.artists.clone();
+                            obj.artists = track.artists.clone();
                         }
                     }
-                    with_pointer(
-                        button(
-                            text(display_album)
-                                .size(11)
-                                .font(theme::FONT_MONO)
-                                .wrapping(iced::widget::text::Wrapping::None),
-                        )
-                        .padding(0)
-                        .on_press(Message::SelectAlbum(album_obj))
-                        .style(theme::table_link_button(theme::COLOR_TEXT_SECONDARY)),
-                    )
-                } else {
-                    text(display_album)
-                        .size(11)
-                        .font(theme::FONT_MONO)
-                        .wrapping(iced::widget::text::Wrapping::None)
-                        .color(theme::COLOR_TEXT_SECONDARY)
-                        .into()
-                };
+                    obj
+                });
+                let album_cell = crate::views::hover_preview::album_hover_cell(
+                    catalog,
+                    album_obj,
+                    display_album,
+                    theme::COLOR_TEXT_SECONDARY,
+                    true,
+                );
 
                 let is_liked = catalog.is_track_favorite(track.id);
                 let heart_icon_str = if is_liked {
@@ -526,7 +518,8 @@ pub fn view_artist_detail<'a>(
                     .clip(true)
                     .width(Length::FillPortion(5)),
                     container(album_cell)
-                        .center_y(Length::Fixed(20.0))
+                        .height(Length::Fill)
+                        .center_y(Length::Fill)
                         .clip(true)
                         .width(Length::FillPortion(4)),
                     text(dur_str)
@@ -545,6 +538,7 @@ pub fn view_artist_detail<'a>(
                         .width(Length::Fixed(60.0)),
                 ]
                 .spacing(12)
+                .height(Length::Fill)
                 .align_y(Alignment::Center);
 
                 let row_btn = button(
@@ -666,11 +660,13 @@ pub fn view_artist_detail<'a>(
         body_col = body_col.push(discography_col);
     }
 
-    let scroll_body = scrollable(body_col)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .direction(theme::slick_scrollable_direction())
-        .style(theme::slick_scrollable);
+    let scroll_body = crate::views::smooth_scroll(
+        scrollable(body_col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .direction(theme::slick_scrollable_direction())
+            .style(theme::slick_scrollable),
+    );
 
     let main_content = column![scroll_body]
         .spacing(14)

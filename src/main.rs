@@ -59,6 +59,7 @@ pub fn main() -> iced::Result {
             size: initial_size,
             position: initial_position,
             min_size: Some(iced::Size::new(900.0, 600.0)),
+            exit_on_close_request: false,
             ..Default::default()
         })
         .font(include_bytes!("../fonts/wqy-microhei.ttc").as_slice())

@@ -48,6 +48,9 @@ pub enum ApiError {
     #[error("No refresh token available to refresh session")]
     MissingRefreshToken,
 
+    #[error("Track is already in this playlist")]
+    DuplicatePlaylistTrack,
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }

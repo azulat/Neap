@@ -59,20 +59,19 @@ Neap embraces a **Technical Brutalism / Cyber-Acoustic Minimalist** aesthetic. I
 ## 3. Typography & Hierarchy
 
 ### 3.1 Font Family
-Neap uses `M PLUS 1 Code` for an ultra-clean, high-performance technical monospace layout with complete Unicode and Japanese CJK coverage:
-* **Primary:** `M PLUS 1 Code` (embedded TrueType font, ~3.7 MB)
-* **Coverage:** Half-width monospaced Latin, Greek, Cyrillic, plus full-width Japanese Hiragana, Katakana, and Joyo Kanji ideograms out of the box.
+Neap embeds `WenQuanYi Micro Hei Mono` (~5.0 MB TrueType Collection) for an ultra-clean, high-performance technical monospace layout with broad international coverage:
+* **Primary:** `WenQuanYi Micro Hei Mono` (embedded TTC font)
+* **Coverage:** Latin, Greek, Cyrillic (Russian), Japanese (Hiragana, Katakana, Kanji), and Simplified & Traditional Chinese (~40,000+ glyphs) out of the box.
 * **Shaping Strategy:**
-  * Use `Shaping::Basic` (default) for long item lists (track table rows, album cells) to maintain 60-144 FPS smooth scrolling without HarfBuzz CPU overhead.
-  * Reserve `Shaping::Advanced` strictly for solitary title displays or cursive script elements where contextual OpenType shaping is mandatory.
+  * Use `theme::text_shaping(s)` which defaults to `Shaping::Basic` for sub-microsecond rendering of Latin, Cyrillic, Japanese, and Chinese text, and dynamically switches to `Shaping::Advanced` only when a string contains complex scripts (e.g. Arabic, emoji).
 
 ```rust
-pub const FONT_MONO: iced::Font = iced::Font::with_name("M PLUS 1 Code");
+pub const FONT_MONO: iced::Font = iced::Font::with_name("WenQuanYi Micro Hei Mono");
 ```
 
 ### 3.2 Casing & Style Rules
-* **No Forced Uppercase:** Never apply `.to_uppercase()` to track titles, artist names, album titles, or metadata. Preserve original catalog casing exactly as Tidal returns it.
-* **Title Casing for UI Elements:** Navigation items, headers, buttons, and column titles use natural Title Case (e.g. `Favorite Tracks`, `Title & Artist`, `Album`, `Duration`, `Log out`). Acronyms (such as `FLAC`) remain uppercase.
+* **No All-Uppercase UI Text:** Never render user-facing UI text in ALL CAPS (including section badges, loading banners, error headings, quality labels, and buttons), and never apply `.to_uppercase()` / `.to_ascii_uppercase()` to track titles, artist names, album titles, or metadata. Preserve original catalog casing exactly as Tidal returns it.
+* **Natural Title Case / Sentence Case:** Navigation items, headers, buttons, badges, and column titles use natural Title Case or Sentence case (e.g. `Favorite Tracks`, `Artist`, `Playlist`, `Low` / `High` / `Max`, `Searching Tidal catalog...`, `Log out`).
 
 ### 3.3 Type Scale
 | Level | Size | Weight | Line Height | Application |
@@ -148,14 +147,16 @@ pub const FONT_MONO: iced::Font = iced::Font::with_name("M PLUS 1 Code");
 * **Section Headers:** `Tracks` header rendered at `22 pt` bold (`#EDEDED`) with `16.0 px` bottom margin.
 
 ### 4.3 Zone 3: Fixed Bottom Playback Bar
-* **Height:** Fixed `72px`.
+* **Height:** Fixed `94px` (`PLAYBACK_BAR_HEIGHT`).
 * **Background:** `SURFACE_PANEL` (`#080808`), top border `1px solid #1A1A1A`.
 * **Columns:**
-  * **Left (FillPortion 1):**
-    * Square Album Art: `44x44px`, border radius `0px` placeholder box.
-    * Title: `TEXT_PRIMARY` (`#EDEDED`), 12px, truncated if long.
-    * Artist: `TEXT_SECONDARY` (`#8C8C8C`), 11px (shows `• Loading...` during buffering).
-  * **Center (FillPortion 2, Max Width 700px, 25% margin):**
+  * **Left (`FillPortion(3)`):**
+    * Square Album Art: `57x57 px` (`COVER_SIZE`), border radius `0px` placeholder box.
+    * Title Row: `TEXT_PRIMARY` (`#EDEDED`), 12px truncated cleanly, followed immediately by inline quick-action buttons (`22x22 px`) whenever a track is loaded:
+      - Favorite Heart (`♡` / `♥`): toggles like/unlike for the current track.
+      - More Options (`...`): opens the floating track options menu anchored upward (`OverlayPlacement::AbovePoint`) with the same actions as row right-click menus excluding `Play next`.
+    * Artist: `TEXT_SECONDARY` (`#8C8C8C`), 11px, rendering all credited artists (`artists_display()`).
+  * **Center (`FillPortion(4)`, Max Width `700px`):**
     * Playback Controls row: Symmetric 5-button technical cluster:
       `[🔀 Shuffle]` `[⏮ Prev]` `[ ▶ / ⏸ Play/Pause ]` `[⏭ Next]` `[🔁 Repeat]`
       - Play/Pause is perfectly centered with 2 controls on each side.
@@ -164,9 +165,16 @@ pub const FONT_MONO: iced::Font = iced::Font::with_name("M PLUS 1 Code");
       * Elapsed time (e.g. `01:42`) on the left (11px, `TEXT_MUTED`, 40px width).
       * Sharp technical horizontal slider (`WithPointer` cursor, `ACCENT_TEAL` fill).
       * Total track duration (e.g. `04:15`) on the right (11px, `TEXT_MUTED`, 40px width).
-  * **Right (FillPortion 1):**
+  * **Right (`FillPortion(3)`):**
     * Quality Tier Button: Tidal tier badge (`Low`, `High`, `Max`) with corresponding color token.
-    * Volume Control: Icon + horizontal slider (`WithPointer` cursor) + percentage (`0%` - `100%`).
+    * Volume Control: Mute toggle icon + horizontal slider (`WithPointer` cursor) + percentage (`0%` - `100%`).
+
+### 4.4 Overlays, Hover Previews & Modals
+* **Track Grid Hover Previews (`HoverPreview`):** Hovering an artist or album link inside any track table reveals a floating `120x120 px` preview (`0px` square frame for albums, `60px` circular frame for artist portraits) anchored above the cell with automatic downward flip near the top viewport edge and immediate dismissal on exit, scroll, or overlay activation.
+* **Context Menus & Submenus (`OverlayHost`):**
+  * Floating context menus isolate background hover (`Cursor::Unavailable`) and support an adjacent `Add to playlist` submenu (`240px` wide) with automatic left-side horizontal flip and vertical viewport clamping.
+  * Submenu item order: `Create new playlist`, `Show all playlists`, divider, then up to 8 most recent user-owned playlists.
+* **Brutalist Modals:** Centered dialogs over a dimmed backdrop (`rgba(0, 0, 0, 0.6)`) with sharp `0px` borders (`sort_menu_container`) for creating playlists/folders, searching all user playlists (`Show all playlists`), and confirming duplicate playlist additions (`Duplicate` — `"This track is already in your playlist"` with `Cancel` and `Add Anyway`).
 
 ---
 

@@ -15,6 +15,8 @@ pub struct CompactTrack {
     pub duration: u64,
     pub artist_id: Option<u64>,
     pub artist_name: Arc<str>,
+    pub artists_display: Arc<str>,
+    pub artists: Vec<(u64, Arc<str>)>,
     pub album_id: Option<u64>,
     pub album_title: Arc<str>,
     pub album_cover: Option<Arc<str>>,
@@ -28,6 +30,11 @@ impl CompactTrack {
     #[inline]
     pub fn artist_name(&self) -> &str {
         &self.artist_name
+    }
+
+    #[inline]
+    pub fn artists_display(&self) -> &str {
+        &self.artists_display
     }
 
     #[inline]
@@ -59,13 +66,28 @@ impl CompactTrack {
         })
     }
 
+    pub fn all_artists(&self) -> Vec<Artist> {
+        if !self.artists.is_empty() {
+            self.artists
+                .iter()
+                .map(|(id, name)| Artist {
+                    id: *id,
+                    name: name.to_string(),
+                    picture: None,
+                })
+                .collect()
+        } else {
+            self.to_artist().into_iter().collect()
+        }
+    }
+
     pub fn to_track(&self) -> Track {
         Track {
             id: self.id,
             title: self.title.to_string(),
             duration: self.duration,
             artist: self.to_artist(),
-            artists: self.to_artist().into_iter().collect(),
+            artists: self.all_artists(),
             album: self.album_id.map(|id| Album {
                 id,
                 title: self.album_title.to_string(),
@@ -99,6 +121,8 @@ pub struct CompactAlbum {
     pub title: Arc<str>,
     pub artist_id: Option<u64>,
     pub artist_name: Arc<str>,
+    pub artists_display: Arc<str>,
+    pub artists: Vec<(u64, Arc<str>)>,
     pub cover: Option<Arc<str>>,
     pub release_year: Option<Arc<str>>,
     pub search_key: Arc<str>,
@@ -108,6 +132,11 @@ impl CompactAlbum {
     #[inline]
     pub fn artist_name(&self) -> &str {
         &self.artist_name
+    }
+
+    #[inline]
+    pub fn artists_display(&self) -> &str {
+        &self.artists_display
     }
 
     #[inline]
@@ -132,13 +161,28 @@ impl CompactAlbum {
         })
     }
 
+    pub fn all_artists(&self) -> Vec<Artist> {
+        if !self.artists.is_empty() {
+            self.artists
+                .iter()
+                .map(|(id, name)| Artist {
+                    id: *id,
+                    name: name.to_string(),
+                    picture: None,
+                })
+                .collect()
+        } else {
+            self.to_artist().into_iter().collect()
+        }
+    }
+
     pub fn to_album(&self) -> Album {
         Album {
             id: self.id,
             title: self.title.to_string(),
             cover: self.cover.as_ref().map(|c| c.to_string()),
             artist: self.to_artist(),
-            artists: self.to_artist().into_iter().collect(),
+            artists: self.all_artists(),
             release_date: self.release_year.as_ref().map(|y| format!("{y}-01-01")),
             number_of_tracks: None,
             duration: None,

@@ -5,13 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
 
-use api::{DeviceAuthPollStatus, PlaylistItem, TidalClient, Track};
+use api::{ApiError, DeviceAuthPollStatus, PlaylistItem, TidalClient, Track};
 use audio::{AudioEvent, AudioPlayer, PlaybackStatus};
-use iced::widget::{column, container, row};
-use iced::{Element, Length, Subscription, Task};
+use iced::widget::{column, container, row, stack, text, text_input};
+use iced::{Alignment, Element, Length, Padding, Subscription, Task};
 
-use crate::message::{CoverLoadOutcome, Message, SearchResultsPayload};
+use crate::message::{AddToPlaylistOutcome, CoverLoadOutcome, Message, SearchResultsPayload};
 use crate::platform;
+use crate::state::catalog::DuplicateTrackPrompt;
 use crate::state::{
     AlbumSortColumn, AuthState, CatalogState, CollectionTab, NavTab, PlaybackState, SearchTab,
     SortDirection, ViewRoute,
@@ -30,6 +31,7 @@ pub struct Neap {
     pub cover_semaphore: Arc<tokio::sync::Semaphore>,
     pub settings: crate::storage::UserSettings,
     pub last_settings_save: Option<std::time::Instant>,
+    pub last_position_save: Option<std::time::Instant>,
 }
 
 impl Neap {
@@ -46,6 +48,20 @@ impl Neap {
         playback.quality_tier = settings.quality_tier;
         playback.queue.set_repeat_mode(settings.repeat_mode);
         playback.queue.set_shuffled(settings.is_shuffled);
+
+        let restored_cover_task = if let Some(ref track) = settings.last_track {
+            playback.queue.set_tracks(vec![track.clone()], Some(0));
+            let clamped_pos = Duration::from_millis(settings.last_position_ms)
+                .min(Duration::from_secs(track.duration));
+            playback.current_position = clamped_pos;
+            playback.status = PlaybackStatus::Stopped;
+            track
+                .cover_url(160)
+                .map(|url| fetch_playback_cover_task(client.http().clone(), track.id, url))
+                .unwrap_or_else(Task::none)
+        } else {
+            Task::none()
+        };
 
         let initial_volume = if settings.is_muted {
             0.0
@@ -72,6 +88,7 @@ impl Neap {
             cover_semaphore: Arc::new(tokio::sync::Semaphore::new(12)),
             settings,
             last_settings_save: None,
+            last_position_save: None,
         };
 
         let init_task = iced::window::get_latest()
@@ -89,8 +106,25 @@ impl Neap {
 
         (
             app,
-            Task::batch(vec![Task::done(Message::CheckSavedSession), init_task]),
+            Task::batch(vec![
+                Task::done(Message::CheckSavedSession),
+                init_task,
+                restored_cover_task,
+            ]),
         )
+    }
+
+    fn sync_settings_from_state(&mut self) {
+        self.settings.volume = self.playback.volume;
+        self.settings.is_muted = self.playback.is_muted;
+        self.settings.quality_tier = self.playback.quality_tier;
+        self.settings.repeat_mode = self.playback.queue.repeat_mode();
+        self.settings.is_shuffled = self.playback.queue.is_shuffled();
+        self.settings.tracks_sort = self.catalog.tracks_sort;
+        self.settings.albums_sort = self.catalog.albums_sort;
+        self.settings.playlists_sort = self.catalog.playlists_sort;
+        self.settings.last_track = self.playback.current_track().cloned();
+        self.settings.last_position_ms = self.playback.current_position.as_millis() as u64;
     }
 
     pub fn persist_settings(&mut self, force: bool) {
@@ -103,16 +137,16 @@ impl Neap {
             }
         }
         self.last_settings_save = Some(now);
-
-        self.settings.volume = self.playback.volume;
-        self.settings.is_muted = self.playback.is_muted;
-        self.settings.quality_tier = self.playback.quality_tier;
-        self.settings.repeat_mode = self.playback.queue.repeat_mode();
-        self.settings.is_shuffled = self.playback.queue.is_shuffled();
-        self.settings.tracks_sort = self.catalog.tracks_sort;
-        self.settings.albums_sort = self.catalog.albums_sort;
-        self.settings.playlists_sort = self.catalog.playlists_sort;
+        self.sync_settings_from_state();
         self.settings.save_async();
+    }
+
+    pub fn persist_settings_sync(&mut self) {
+        self.last_settings_save = Some(std::time::Instant::now());
+        self.sync_settings_from_state();
+        if let Err(err) = self.settings.save() {
+            tracing::warn!("Failed to persist settings on exit: {err}");
+        }
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -173,6 +207,7 @@ impl Neap {
                             Task::done(Message::LoadAlbums),
                             Task::done(Message::LoadArtists),
                             Task::done(Message::LoadPlaylists),
+                            Task::done(Message::LoadUserPlaylists),
                             Task::done(Message::BuildSearchIndex),
                         ]);
                     }
@@ -299,6 +334,9 @@ impl Neap {
                 self.auth = AuthState::LoggedOut { error: None };
                 self.catalog = CatalogState::new();
                 self.playback = PlaybackState::new();
+                self.settings.last_track = None;
+                self.settings.last_position_ms = 0;
+                self.persist_settings_sync();
 
                 Task::perform(
                     async move {
@@ -494,14 +532,14 @@ impl Neap {
             }
             Message::SearchDebounceTick(gen) => {
                 if gen == self.catalog.search_debounce_gen {
-                    self.execute_search()
+                    self.execute_search(false)
                 } else {
                     Task::none()
                 }
             }
             Message::SearchSubmit => {
                 self.catalog.search_debounce_gen += 1;
-                self.execute_search()
+                self.execute_search(false)
             }
             Message::SearchClear => {
                 self.catalog.search_debounce_gen += 1;
@@ -510,13 +548,71 @@ impl Neap {
             }
             Message::SearchSelectTab(tab) => {
                 self.catalog.set_search_tab(tab);
-                if !self.catalog.search.query.trim().is_empty() {
-                    self.execute_search()
+                let snap_task = iced::widget::scrollable::snap_to(
+                    iced::widget::scrollable::Id::new(views::search::SEARCH_SCROLLABLE_ID),
+                    iced::widget::scrollable::RelativeOffset::START,
+                );
+                let query = self.catalog.search.query.trim().to_string();
+                if query.is_empty() {
+                    snap_task
+                } else if query == self.catalog.search.executed_query
+                    && self.catalog.is_active_search_tab_loaded()
+                {
+                    Task::batch(vec![snap_task, self.sync_and_fetch_search_covers()])
+                } else {
+                    Task::batch(vec![snap_task, self.execute_search(true)])
+                }
+            }
+            Message::SearchScrolled(viewport) => {
+                let bounds = viewport.bounds();
+                let content_bounds = viewport.content_bounds();
+                let offset_y = viewport.absolute_offset().y;
+
+                self.catalog.search.scroll_y = offset_y;
+                self.catalog.search.viewport_height = bounds.height;
+
+                self.catalog.search.scroll_generation =
+                    self.catalog.search.scroll_generation.wrapping_add(1);
+                let current_gen = self.catalog.search.scroll_generation;
+                let debounce_task = Task::perform(
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        current_gen
+                    },
+                    Message::SearchScrollDebounceTick,
+                );
+
+                let remaining = content_bounds.height - (offset_y + bounds.height);
+                if remaining < 400.0 {
+                    if let Some((request_id, next_offset)) =
+                        self.catalog.start_loading_more_search()
+                    {
+                        let query = self.catalog.search.executed_query.clone();
+                        let tab = self.catalog.search.active_tab;
+                        let load_task =
+                            self.dispatch_search_fetch(request_id, tab, query, next_offset, true);
+                        return Task::batch(vec![debounce_task, load_task]);
+                    }
+                }
+
+                debounce_task
+            }
+            Message::SearchScrollDebounceTick(gen) => {
+                if gen == self.catalog.search.scroll_generation {
+                    self.sync_and_fetch_search_covers()
                 } else {
                     Task::none()
                 }
             }
-            Message::SearchResultsLoaded(result) => {
+            Message::SearchResultsLoaded {
+                request_id,
+                append,
+                result,
+            } => {
+                if request_id != self.catalog.search.request_id {
+                    return Task::none();
+                }
+
                 match result {
                     Ok(payload) => {
                         match payload {
@@ -524,24 +620,112 @@ impl Neap {
                                 self.catalog.set_search_results_all(global);
                             }
                             SearchResultsPayload::Tracks(res) => {
-                                self.catalog.set_search_results_tracks(res);
+                                self.catalog.set_search_results_tracks(res, append);
                             }
                             SearchResultsPayload::Albums(res) => {
-                                self.catalog.set_search_results_albums(res);
+                                self.catalog.set_search_results_albums(res, append);
                             }
                             SearchResultsPayload::Artists(res) => {
-                                self.catalog.set_search_results_artists(res);
+                                self.catalog.set_search_results_artists(res, append);
                             }
                             SearchResultsPayload::Playlists(res) => {
-                                self.catalog.set_search_results_playlists(res);
+                                self.catalog.set_search_results_playlists(res, append);
                             }
                         }
                         return self.sync_and_fetch_search_covers();
                     }
                     Err(err) => {
                         self.catalog.search.is_loading = false;
-                        self.catalog.search.error = Some(err);
+                        self.catalog.search.tracks_paging.is_loading_more = false;
+                        self.catalog.search.albums_paging.is_loading_more = false;
+                        self.catalog.search.artists_paging.is_loading_more = false;
+                        self.catalog.search.playlists_paging.is_loading_more = false;
+                        if !append {
+                            self.catalog.search.error = Some(err);
+                        }
                     }
+                }
+                Task::none()
+            }
+            Message::HoverAlbumPreview {
+                album_id,
+                cover_url,
+            } => {
+                if self.catalog.get_album_preview_cover(album_id).is_some()
+                    || self.catalog.in_flight_hover_albums.contains(&album_id)
+                    || self.catalog.failed_hover_albums.contains(&album_id)
+                {
+                    return Task::none();
+                }
+                self.catalog.in_flight_hover_albums.insert(album_id);
+                let http = self.client.http().clone();
+                let sem = Arc::clone(&self.cover_semaphore);
+                Task::perform(
+                    async move { fetch_and_decode_cover(http, sem, cover_url, false).await },
+                    move |outcome| Message::HoverAlbumCoverLoaded { album_id, outcome },
+                )
+            }
+            Message::HoverAlbumCoverLoaded { album_id, outcome } => {
+                self.catalog.in_flight_hover_albums.remove(&album_id);
+                match outcome {
+                    CoverLoadOutcome::Loaded(w, h, pixels) => {
+                        self.catalog.insert_hover_album_cover(
+                            album_id,
+                            iced::widget::image::Handle::from_rgba(w, h, pixels),
+                        );
+                    }
+                    CoverLoadOutcome::Failed => {
+                        self.catalog.failed_hover_albums.insert(album_id);
+                    }
+                    CoverLoadOutcome::Cancelled => {}
+                }
+                Task::none()
+            }
+            Message::HoverArtistPreview {
+                artist_id,
+                picture_url,
+            } => {
+                if self.catalog.get_artist_preview_cover(artist_id).is_some()
+                    || self.catalog.in_flight_hover_artists.contains(&artist_id)
+                    || self.catalog.failed_hover_artists.contains(&artist_id)
+                {
+                    return Task::none();
+                }
+                self.catalog.in_flight_hover_artists.insert(artist_id);
+                let client = self.client.clone();
+                let http = self.client.http().clone();
+                let sem = Arc::clone(&self.cover_semaphore);
+                Task::perform(
+                    async move {
+                        let resolved_url = match picture_url {
+                            Some(url) => Some(url),
+                            None => client
+                                .get_artist(artist_id)
+                                .await
+                                .ok()
+                                .and_then(|a| a.picture_url(320)),
+                        };
+                        match resolved_url {
+                            Some(url) => fetch_and_decode_cover(http, sem, url, true).await,
+                            None => CoverLoadOutcome::Failed,
+                        }
+                    },
+                    move |outcome| Message::HoverArtistCoverLoaded { artist_id, outcome },
+                )
+            }
+            Message::HoverArtistCoverLoaded { artist_id, outcome } => {
+                self.catalog.in_flight_hover_artists.remove(&artist_id);
+                match outcome {
+                    CoverLoadOutcome::Loaded(w, h, pixels) => {
+                        self.catalog.insert_hover_artist_cover(
+                            artist_id,
+                            iced::widget::image::Handle::from_rgba(w, h, pixels),
+                        );
+                    }
+                    CoverLoadOutcome::Failed => {
+                        self.catalog.failed_hover_artists.insert(artist_id);
+                    }
+                    CoverLoadOutcome::Cancelled => {}
                 }
                 Task::none()
             }
@@ -1773,9 +1957,22 @@ impl Neap {
                             .collection_playlists
                             .insert(0, PlaylistItem::Playlist(playlist.clone()));
                         self.catalog.total_collection_playlists += 1;
+                        self.catalog.user_playlists.insert(0, playlist.clone());
+                        self.catalog.sort_user_playlists_by_recency();
+
+                        if let Some(track) = self.catalog.pending_track_for_new_playlist.take() {
+                            return Task::done(Message::AddTrackToPlaylist {
+                                playlist_uuid: playlist.uuid,
+                                playlist_title: playlist.title,
+                                track_id: track.id,
+                                allow_duplicates: false,
+                            });
+                        }
+
                         return Task::done(Message::SelectPlaylist(playlist));
                     }
                     Err(err) => {
+                        self.catalog.pending_track_for_new_playlist = None;
                         self.catalog
                             .set_error(format!("Failed to create playlist: {err}"));
                     }
@@ -1804,6 +2001,7 @@ impl Neap {
                 self.catalog.albums_viewport_height = height;
                 self.catalog.artists_viewport_height = height;
                 self.catalog.playlists_viewport_height = height;
+                self.catalog.search.viewport_height = (height - 200.0).max(300.0);
                 self.catalog.tracks_viewport_height = (height - 200.0).max(300.0);
                 if self.catalog.current_tab == NavTab::Collection {
                     if self.catalog.collection_tab == CollectionTab::Albums
@@ -1819,6 +2017,8 @@ impl Neap {
                     {
                         return self.sync_and_fetch_playlist_covers();
                     }
+                } else if self.catalog.current_tab == NavTab::Search {
+                    return self.sync_and_fetch_search_covers();
                 }
                 Task::none()
             }
@@ -1827,6 +2027,11 @@ impl Neap {
                 self.settings.window_y = Some(y);
                 self.persist_settings(false);
                 Task::none()
+            }
+            Message::WindowCloseRequested => {
+                self.persist_settings_sync();
+                let _ = self.player.try_send(audio::AudioCommand::Stop);
+                iced::exit()
             }
 
             // --- Playback Controls ---
@@ -1876,7 +2081,36 @@ impl Neap {
                 };
                 let track_in_search = search_results.iter().position(|t| t.id == track.id);
 
-                if let Some(pos) = track_in_artist_top {
+                let track_in_search_catalog = if self.catalog.current_tab == NavTab::Search {
+                    let source_tracks: Vec<Track> =
+                        if self.catalog.search.active_tab == SearchTab::All {
+                            self.catalog
+                                .search
+                                .all_items
+                                .iter()
+                                .filter_map(|item| match item {
+                                    crate::state::SearchItem::Track(t) => Some(t.clone()),
+                                    _ => None,
+                                })
+                                .collect()
+                        } else {
+                            self.catalog.search.tracks.clone()
+                        };
+                    source_tracks
+                        .iter()
+                        .position(|t| t.id == track.id)
+                        .map(|pos| (source_tracks, pos))
+                } else {
+                    None
+                };
+
+                if let Some((search_queue, pos)) = track_in_search_catalog {
+                    if self.playback.queue.tracks() != search_queue.as_slice() {
+                        self.playback.queue.set_tracks(search_queue, Some(pos));
+                    } else {
+                        self.playback.queue.play_index(pos);
+                    }
+                } else if let Some(pos) = track_in_artist_top {
                     if self.playback.queue.tracks() != self.catalog.artist_top_tracks.as_slice() {
                         self.playback
                             .queue
@@ -1926,67 +2160,7 @@ impl Neap {
                     self.playback.queue.set_tracks(vec![track.clone()], Some(0));
                 }
 
-                self.playback.cover_handle = None;
-                self.playback.status = PlaybackStatus::Buffering;
-                self.playback.current_position = Duration::ZERO;
-                self.catalog.clear_error();
-
-                let client = self.client.clone();
-                let http = client.http().clone();
-                let track_id = track.id;
-                let cover_url_opt = track.cover_url(160);
-
-                let available_tiers = track.available_quality_tiers();
-                let effective_tier = if available_tiers.contains(&self.playback.quality_tier) {
-                    self.playback.quality_tier
-                } else {
-                    track.max_quality_tier()
-                };
-                let effective_quality = effective_tier.to_api_quality();
-
-                let stream_task = Task::perform(
-                    async move {
-                        client
-                            .get_stream_url(track_id, effective_quality)
-                            .await
-                            .map_err(|e| e.to_string())
-                    },
-                    move |result| Message::StreamUrlResolved {
-                        track: track.clone(),
-                        result,
-                    },
-                );
-
-                let cover_task = if let Some(cover_url) = cover_url_opt {
-                    Task::perform(
-                        async move {
-                            match http.get(&cover_url).send().await {
-                                Ok(res) => {
-                                    if let Ok(bytes) = res.bytes().await {
-                                        tokio::task::spawn_blocking(move || {
-                                            image::load_from_memory(&bytes).ok().map(|img| {
-                                                let rgba = img.to_rgba8();
-                                                let (w, h) = rgba.dimensions();
-                                                (w, h, rgba.into_raw())
-                                            })
-                                        })
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                    } else {
-                                        None
-                                    }
-                                }
-                                Err(_) => None,
-                            }
-                        },
-                        move |decoded| Message::CoverImageLoaded { track_id, decoded },
-                    )
-                } else {
-                    Task::none()
-                };
-
-                Task::batch(vec![stream_task, cover_task])
+                self.start_track_stream(track, None, false)
             }
             Message::CoverImageLoaded { track_id, decoded } => {
                 if let Some(current) = self.playback.current_track() {
@@ -1999,7 +2173,11 @@ impl Neap {
                 }
                 Task::none()
             }
-            Message::StreamUrlResolved { track, result } => {
+            Message::StreamUrlResolved {
+                track,
+                start_position,
+                result,
+            } => {
                 if let Some(current) = self.playback.current_track() {
                     if current.id != track.id {
                         return Task::none();
@@ -2009,7 +2187,7 @@ impl Neap {
                 match result {
                     Ok(url) => {
                         let player = self.player.clone();
-                        self.playback.current_position = Duration::ZERO;
+                        self.playback.current_position = start_position.unwrap_or(Duration::ZERO);
                         let buffer_quality = match self.playback.quality_tier {
                             api::TidalQualityTier::Low => audio::AudioBufferQuality::Low,
                             api::TidalQualityTier::High => audio::AudioBufferQuality::Lossless,
@@ -2018,7 +2196,7 @@ impl Neap {
                         let duration_secs = Some(track.duration);
                         tokio::spawn(async move {
                             let _ = player
-                                .play_stream(url, None, buffer_quality, duration_secs)
+                                .play_stream(url, start_position, buffer_quality, duration_secs)
                                 .await;
                         });
                         Task::none()
@@ -2035,34 +2213,41 @@ impl Neap {
                 let next_tier = self.playback.cycle_quality_tier();
                 self.persist_settings(true);
 
-                if let Some(track) = self.playback.current_track() {
-                    let track_id = track.id;
-                    let client = self.client.clone();
-                    let player = self.player.clone();
-                    let current_pos = self.playback.current_position;
-                    let api_quality = next_tier.to_api_quality();
-                    let buffer_quality = match next_tier {
-                        api::TidalQualityTier::Low => audio::AudioBufferQuality::Low,
-                        api::TidalQualityTier::High => audio::AudioBufferQuality::Lossless,
-                        api::TidalQualityTier::Max => audio::AudioBufferQuality::HiRes,
-                    };
-                    let duration_secs = Some(track.duration);
-                    self.playback.status = PlaybackStatus::Buffering;
+                if self.playback.status != PlaybackStatus::Stopped {
+                    if let Some(track) = self.playback.current_track() {
+                        let track_id = track.id;
+                        let client = self.client.clone();
+                        let player = self.player.clone();
+                        let current_pos = self.playback.current_position;
+                        let api_quality = next_tier.to_api_quality();
+                        let buffer_quality = match next_tier {
+                            api::TidalQualityTier::Low => audio::AudioBufferQuality::Low,
+                            api::TidalQualityTier::High => audio::AudioBufferQuality::Lossless,
+                            api::TidalQualityTier::Max => audio::AudioBufferQuality::HiRes,
+                        };
+                        let duration_secs = Some(track.duration);
+                        self.playback.status = PlaybackStatus::Buffering;
 
-                    return Task::perform(
-                        async move {
-                            let url = client
-                                .get_stream_url(track_id, api_quality)
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            player
-                                .play_stream(url, Some(current_pos), buffer_quality, duration_secs)
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            Ok(())
-                        },
-                        Message::StreamSwapped,
-                    );
+                        return Task::perform(
+                            async move {
+                                let url = client
+                                    .get_stream_url(track_id, api_quality)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                player
+                                    .play_stream(
+                                        url,
+                                        Some(current_pos),
+                                        buffer_quality,
+                                        duration_secs,
+                                    )
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                Ok(())
+                            },
+                            Message::StreamSwapped,
+                        );
+                    }
                 }
                 Task::none()
             }
@@ -2076,16 +2261,19 @@ impl Neap {
             Message::TogglePlayPause => {
                 let player = self.player.clone();
                 match self.playback.status {
-                    PlaybackStatus::Playing => Task::perform(
-                        async move {
-                            let _ = player.pause().await;
-                        },
-                        |_| {
-                            Message::AudioEventReceived(AudioEvent::StateChanged(
-                                PlaybackStatus::Paused,
-                            ))
-                        },
-                    ),
+                    PlaybackStatus::Playing => {
+                        self.persist_settings(true);
+                        Task::perform(
+                            async move {
+                                let _ = player.pause().await;
+                            },
+                            |_| {
+                                Message::AudioEventReceived(AudioEvent::StateChanged(
+                                    PlaybackStatus::Paused,
+                                ))
+                            },
+                        )
+                    }
                     PlaybackStatus::Paused => Task::perform(
                         async move {
                             let _ = player.resume().await;
@@ -2097,8 +2285,12 @@ impl Neap {
                         },
                     ),
                     PlaybackStatus::Stopped => {
-                        if let Some(track) = self.playback.current_track() {
-                            Task::done(Message::PlayTrack(track.clone()))
+                        if let Some(track) = self.playback.current_track().cloned() {
+                            let saved_pos = self.playback.current_position;
+                            let start_position = (saved_pos > Duration::ZERO
+                                && saved_pos < Duration::from_secs(track.duration))
+                            .then_some(saved_pos);
+                            self.start_track_stream(track, start_position, true)
                         } else if let Some(first) = self.catalog.favorite_tracks.first() {
                             Task::done(Message::PlayTrack(first.clone()))
                         } else {
@@ -2110,13 +2302,14 @@ impl Neap {
             }
             Message::Seek(pos) => {
                 self.playback.current_position = pos;
+                self.persist_settings(true);
                 if self.playback.status != PlaybackStatus::Stopped {
                     self.playback.status = PlaybackStatus::Buffering;
+                    let player = self.player.clone();
+                    tokio::spawn(async move {
+                        let _ = player.seek(pos).await;
+                    });
                 }
-                let player = self.player.clone();
-                tokio::spawn(async move {
-                    let _ = player.seek(pos).await;
-                });
                 Task::none()
             }
             Message::SeekPreview(pos) => {
@@ -2126,14 +2319,15 @@ impl Neap {
             }
             Message::SeekRelease => {
                 self.playback.is_seeking = false;
+                let pos = self.playback.current_position;
+                self.persist_settings(true);
                 if self.playback.status != PlaybackStatus::Stopped {
                     self.playback.status = PlaybackStatus::Buffering;
+                    let player = self.player.clone();
+                    tokio::spawn(async move {
+                        let _ = player.seek(pos).await;
+                    });
                 }
-                let pos = self.playback.current_position;
-                let player = self.player.clone();
-                tokio::spawn(async move {
-                    let _ = player.seek(pos).await;
-                });
                 Task::none()
             }
             Message::SetVolume(vol) => {
@@ -2186,6 +2380,15 @@ impl Neap {
                         && self.playback.status != PlaybackStatus::Buffering
                     {
                         self.playback.update_position(pos);
+                        let now = std::time::Instant::now();
+                        let should_save = self
+                            .last_position_save
+                            .map(|last| now.duration_since(last) >= Duration::from_secs(5))
+                            .unwrap_or(true);
+                        if should_save {
+                            self.last_position_save = Some(now);
+                            self.persist_settings(true);
+                        }
                     }
                     Task::none()
                 }
@@ -2199,6 +2402,7 @@ impl Neap {
                     if let Some(next_track) = self.playback.queue.advance_next(true) {
                         return Task::done(Message::PlayTrack(next_track.clone()));
                     }
+                    self.persist_settings(true);
                     Task::none()
                 }
                 AudioEvent::Error(err) => {
@@ -2208,10 +2412,14 @@ impl Neap {
                 }
             },
 
-            // --- Track Context Menu ---
+            // --- Track Context Menu & Playlist Additions ---
             Message::OpenTrackContextMenu { track, position } => {
                 self.catalog.open_track_context_menu(track, position);
-                Task::none()
+                self.ensure_user_playlists_task()
+            }
+            Message::OpenPlaybackTrackMenu { track, position } => {
+                self.catalog.open_playback_track_menu(track, position);
+                self.ensure_user_playlists_task()
             }
             Message::CloseTrackContextMenu => {
                 self.catalog.close_track_context_menu();
@@ -2258,11 +2466,247 @@ impl Neap {
                     Task::none()
                 }
             }
+            Message::LoadUserPlaylists => {
+                if self.catalog.is_loading_user_playlists {
+                    return Task::none();
+                }
+                self.catalog.is_loading_user_playlists = true;
+                let client = self.client.clone();
+                Task::perform(
+                    async move { client.get_user_playlists().await.map_err(|e| e.to_string()) },
+                    Message::UserPlaylistsLoaded,
+                )
+            }
+            Message::UserPlaylistsLoaded(result) => {
+                self.catalog.is_loading_user_playlists = false;
+                if let Ok(playlists) = result {
+                    self.catalog.set_user_playlists(playlists);
+                }
+                Task::none()
+            }
+            Message::SetAddToPlaylistSubmenuOpen(is_open) => {
+                self.catalog.set_add_to_playlist_submenu_open(is_open);
+                if is_open {
+                    self.ensure_user_playlists_task()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ToggleAddToPlaylistSubmenu => {
+                self.catalog.toggle_add_to_playlist_submenu();
+                if self
+                    .catalog
+                    .track_context_menu
+                    .as_ref()
+                    .is_some_and(|m| m.is_add_to_playlist_open)
+                {
+                    self.ensure_user_playlists_task()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::OpenAllPlaylistsModal(track) => {
+                self.catalog.open_all_playlists_modal(track);
+                let focus_task = text_input::focus(text_input::Id::new(
+                    views::playlists::ALL_PLAYLISTS_SEARCH_INPUT_ID,
+                ));
+                let load_task = self.ensure_user_playlists_task();
+                Task::batch(vec![focus_task, load_task])
+            }
+            Message::CloseAllPlaylistsModal => {
+                self.catalog.close_all_playlists_modal();
+                Task::none()
+            }
+            Message::AllPlaylistsModalSearchChanged(query) => {
+                self.catalog.add_to_playlist_search_query = query;
+                Task::none()
+            }
+            Message::PromptCreatePlaylistWithTrack(track) => {
+                self.catalog.prompt_create_playlist_with_track(track);
+                Task::none()
+            }
+            Message::AddTrackToPlaylist {
+                playlist_uuid,
+                playlist_title,
+                track_id,
+                allow_duplicates,
+            } => {
+                self.catalog.close_track_context_menu();
+                self.catalog.close_all_playlists_modal();
+                self.catalog.duplicate_track_prompt = None;
+
+                let client = self.client.clone();
+                let uuid = playlist_uuid.clone();
+                Task::perform(
+                    async move {
+                        match client
+                            .add_track_to_playlist(&uuid, track_id, allow_duplicates)
+                            .await
+                        {
+                            Ok(()) => AddToPlaylistOutcome::Added,
+                            Err(ApiError::DuplicatePlaylistTrack) => {
+                                AddToPlaylistOutcome::Duplicate
+                            }
+                            Err(err) => AddToPlaylistOutcome::Error(err.to_string()),
+                        }
+                    },
+                    move |outcome| Message::TrackAddedToPlaylist {
+                        playlist_uuid: playlist_uuid.clone(),
+                        playlist_title: playlist_title.clone(),
+                        track_id,
+                        outcome,
+                    },
+                )
+            }
+            Message::TrackAddedToPlaylist {
+                playlist_uuid,
+                playlist_title,
+                track_id,
+                outcome,
+            } => match outcome {
+                AddToPlaylistOutcome::Added => {
+                    let now_iso = current_utc_iso8601();
+                    self.catalog
+                        .record_track_added_to_playlist(&playlist_uuid, &now_iso);
+                    let mut tasks =
+                        vec![self
+                            .show_playlist_feedback(format!("Added to {playlist_title}"), false)];
+                    if self
+                        .catalog
+                        .selected_playlist
+                        .as_ref()
+                        .is_some_and(|p| p.uuid == playlist_uuid)
+                    {
+                        let client = self.client.clone();
+                        let uuid_req = playlist_uuid.clone();
+                        tasks.push(Task::perform(
+                            async move {
+                                client
+                                    .get_playlist_tracks(&uuid_req)
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            },
+                            move |res| Message::PlaylistTracksLoaded {
+                                playlist_uuid: playlist_uuid.clone(),
+                                result: res,
+                            },
+                        ));
+                    }
+                    Task::batch(tasks)
+                }
+                AddToPlaylistOutcome::Duplicate => {
+                    self.catalog.duplicate_track_prompt = Some(DuplicateTrackPrompt {
+                        playlist_uuid,
+                        playlist_title,
+                        track_id,
+                    });
+                    Task::none()
+                }
+                AddToPlaylistOutcome::Error(err) => {
+                    self.show_playlist_feedback(format!("Failed to add track: {err}"), true)
+                }
+            },
+            Message::ConfirmAddDuplicateTrack => {
+                if let Some(prompt) = self.catalog.duplicate_track_prompt.take() {
+                    Task::done(Message::AddTrackToPlaylist {
+                        playlist_uuid: prompt.playlist_uuid,
+                        playlist_title: prompt.playlist_title,
+                        track_id: prompt.track_id,
+                        allow_duplicates: true,
+                    })
+                } else {
+                    Task::none()
+                }
+            }
+            Message::CloseDuplicateTrackModal => {
+                self.catalog.duplicate_track_prompt = None;
+                Task::none()
+            }
+            Message::ClearPlaylistActionFeedback(gen_id) => {
+                self.catalog.clear_playlist_action_feedback(gen_id);
+                Task::none()
+            }
         }
+    }
+
+    fn start_track_stream(
+        &mut self,
+        track: Track,
+        start_position: Option<Duration>,
+        preserve_cover: bool,
+    ) -> Task<Message> {
+        if !preserve_cover {
+            self.playback.cover_handle = None;
+        }
+        self.playback.status = PlaybackStatus::Buffering;
+        self.playback.current_position = start_position.unwrap_or(Duration::ZERO);
+        self.catalog.clear_error();
+        self.last_position_save = Some(std::time::Instant::now());
+        self.persist_settings(true);
+
+        let client = self.client.clone();
+        let http = client.http().clone();
+        let track_id = track.id;
+        let cover_url_opt = if self.playback.cover_handle.is_none() {
+            track.cover_url(160)
+        } else {
+            None
+        };
+
+        let available_tiers = track.available_quality_tiers();
+        let effective_tier = if available_tiers.contains(&self.playback.quality_tier) {
+            self.playback.quality_tier
+        } else {
+            track.max_quality_tier()
+        };
+        let effective_quality = effective_tier.to_api_quality();
+
+        let stream_task = Task::perform(
+            async move {
+                client
+                    .get_stream_url(track_id, effective_quality)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |result| Message::StreamUrlResolved {
+                track: track.clone(),
+                start_position,
+                result,
+            },
+        );
+
+        let cover_task = if let Some(cover_url) = cover_url_opt {
+            fetch_playback_cover_task(http, track_id, cover_url)
+        } else {
+            Task::none()
+        };
+
+        Task::batch(vec![stream_task, cover_task])
+    }
+
+    fn ensure_user_playlists_task(&mut self) -> Task<Message> {
+        if !self.catalog.user_playlists_loaded && !self.catalog.is_loading_user_playlists {
+            Task::done(Message::LoadUserPlaylists)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn show_playlist_feedback(&mut self, msg: impl Into<String>, is_error: bool) -> Task<Message> {
+        let gen_id = self.catalog.set_playlist_action_feedback(msg, is_error);
+        Task::perform(
+            async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                gen_id
+            },
+            Message::ClearPlaylistActionFeedback,
+        )
     }
 
     fn apply_route(&mut self, route: ViewRoute) -> Task<Message> {
         self.catalog.close_track_context_menu();
+        self.catalog.close_all_playlists_modal();
+        self.catalog.duplicate_track_prompt = None;
         self.catalog.close_album_sort_menu();
         self.catalog.close_playlist_sort_menu();
         self.catalog.close_new_menu();
@@ -2456,7 +2900,7 @@ impl Neap {
                 self.catalog.close_artist_detail();
                 self.catalog.close_playlist_detail();
                 self.catalog.close_folder_detail();
-                Task::none()
+                self.sync_and_fetch_search_covers()
             }
         }
     }
@@ -2722,17 +3166,45 @@ impl Neap {
         Task::batch(tasks)
     }
 
-    fn execute_search(&mut self) -> Task<Message> {
+    fn execute_search(&mut self, from_tab_switch: bool) -> Task<Message> {
         let query = self.catalog.search.query.trim().to_string();
         if query.is_empty() {
             self.catalog.clear_search();
             return Task::none();
         }
 
-        self.catalog.search.is_loading = true;
-        self.catalog.search.error = None;
-        let client = self.client.clone();
+        let is_new_query = query != self.catalog.search.executed_query;
+        if !is_new_query && !from_tab_switch && self.catalog.is_active_search_tab_loaded() {
+            return Task::none();
+        }
+
+        let request_id = self.catalog.begin_search(query.clone());
         let tab = self.catalog.search.active_tab;
+        let snap_task = iced::widget::scrollable::snap_to(
+            iced::widget::scrollable::Id::new(views::search::SEARCH_SCROLLABLE_ID),
+            iced::widget::scrollable::RelativeOffset::START,
+        );
+        let primary_fetch = self.dispatch_search_fetch(request_id, tab, query.clone(), 0, false);
+
+        if is_new_query && tab != SearchTab::All {
+            let overview_fetch =
+                self.dispatch_search_fetch(request_id, SearchTab::All, query, 0, false);
+            Task::batch(vec![snap_task, primary_fetch, overview_fetch])
+        } else {
+            Task::batch(vec![snap_task, primary_fetch])
+        }
+    }
+
+    fn dispatch_search_fetch(
+        &self,
+        request_id: u64,
+        tab: SearchTab,
+        query: String,
+        offset: u32,
+        append: bool,
+    ) -> Task<Message> {
+        let client = self.client.clone();
+        let limit = crate::state::catalog::SEARCH_PAGE_SIZE;
 
         Task::perform(
             async move {
@@ -2743,75 +3215,48 @@ impl Neap {
                         .map(SearchResultsPayload::All)
                         .map_err(|e| e.to_string()),
                     SearchTab::Tracks => client
-                        .search_tracks_page(&query, 50, 0)
+                        .search_tracks_page(&query, limit, offset)
                         .await
                         .map(SearchResultsPayload::Tracks)
                         .map_err(|e| e.to_string()),
                     SearchTab::Albums => client
-                        .search_albums_page(&query, 50, 0)
+                        .search_albums_page(&query, limit, offset)
                         .await
                         .map(SearchResultsPayload::Albums)
                         .map_err(|e| e.to_string()),
                     SearchTab::Artists => client
-                        .search_artists_page(&query, 50, 0)
+                        .search_artists_page(&query, limit, offset)
                         .await
                         .map(SearchResultsPayload::Artists)
                         .map_err(|e| e.to_string()),
                     SearchTab::Playlists => client
-                        .search_playlists_page(&query, 50, 0)
+                        .search_playlists_page(&query, limit, offset)
                         .await
                         .map(SearchResultsPayload::Playlists)
                         .map_err(|e| e.to_string()),
                 }
             },
-            Message::SearchResultsLoaded,
+            move |result| Message::SearchResultsLoaded {
+                request_id,
+                append,
+                result,
+            },
         )
     }
 
     fn sync_and_fetch_search_covers(&mut self) -> Task<Message> {
-        self.catalog.update_shared_needed_album_ids();
-        self.catalog.update_shared_needed_artist_ids();
-        self.catalog.update_shared_needed_playlist_uuids();
+        let (missing_albums, missing_artists, missing_playlists) =
+            self.catalog.sync_visible_search_covers();
 
         let mut tasks = Vec::new();
-
-        for album in &self.catalog.search.albums {
-            let id = album.id;
-            if !self.catalog.album_covers.contains_key(&id)
-                && !self.catalog.in_flight_covers.contains(&id)
-                && !self.catalog.failed_album_covers.contains(&id)
-            {
-                if let Some(url) = album.cover_url(320) {
-                    self.catalog.in_flight_covers.insert(id);
-                    tasks.push(self.fetch_single_album_cover(id, url));
-                }
-            }
+        for (id, url) in missing_albums {
+            tasks.push(self.fetch_single_album_cover(id, url));
         }
-
-        for artist in &self.catalog.search.artists {
-            let id = artist.id;
-            if !self.catalog.artist_covers.contains_key(&id)
-                && !self.catalog.in_flight_artist_covers.contains(&id)
-                && !self.catalog.failed_artist_covers.contains(&id)
-            {
-                if let Some(url) = artist.picture_url(320) {
-                    self.catalog.in_flight_artist_covers.insert(id);
-                    tasks.push(self.fetch_single_artist_cover(id, url));
-                }
-            }
+        for (id, url) in missing_artists {
+            tasks.push(self.fetch_single_artist_cover(id, url));
         }
-
-        for playlist in &self.catalog.search.playlists {
-            let uuid = playlist.uuid.clone();
-            if !self.catalog.playlist_covers.contains_key(&uuid)
-                && !self.catalog.in_flight_playlist_covers.contains(&uuid)
-                && !self.catalog.failed_playlist_covers.contains(&uuid)
-            {
-                if let Some(url) = playlist.cover_url(320) {
-                    self.catalog.in_flight_playlist_covers.insert(uuid.clone());
-                    tasks.push(self.fetch_single_playlist_cover(uuid, url));
-                }
-            }
+        for (uuid, url) in missing_playlists {
+            tasks.push(self.fetch_single_playlist_cover(uuid, url));
         }
 
         if tasks.is_empty() {
@@ -2853,6 +3298,9 @@ impl Neap {
                 point.x.round() as i32,
                 point.y.round() as i32,
             )),
+            iced::Event::Window(iced::window::Event::CloseRequested) => {
+                Some(Message::WindowCloseRequested)
+            }
             _ => None,
         });
 
@@ -2898,23 +3346,120 @@ impl Neap {
                 ]
                 .height(Length::Fill);
 
-                let app_layout = column![main_area, views::view_playback_bar(&self.playback)]
-                    .width(Length::Fill)
-                    .height(Length::Fill);
-
-                let app_layout: Element<'_, Message> =
-                    if let Some(ref menu_state) = self.catalog.track_context_menu {
-                        views::overlay_dropdown(
-                            app_layout,
-                            views::view_track_context_menu(&self.catalog, menu_state),
-                            views::OverlayPlacement::AtPoint(menu_state.position),
-                            Message::CloseTrackContextMenu,
-                        )
+                let main_area: Element<'_, Message> = if let Some((ref feedback_text, is_error)) =
+                    self.catalog.playlist_action_feedback
+                {
+                    let border_color = if is_error {
+                        theme::COLOR_DANGER
                     } else {
-                        app_layout.into()
+                        theme::COLOR_ACCENT_TEAL
                     };
+                    let text_color = if is_error {
+                        theme::COLOR_DANGER
+                    } else {
+                        theme::COLOR_TEXT_PRIMARY
+                    };
+                    let toast_pill = container(
+                        text(feedback_text)
+                            .size(11)
+                            .font(theme::FONT_MONO)
+                            .shaping(theme::text_shaping(feedback_text))
+                            .color(text_color),
+                    )
+                    .padding(Padding {
+                        top: 8.0,
+                        right: 12.0,
+                        bottom: 8.0,
+                        left: 12.0,
+                    })
+                    .style(move |_| container::Style {
+                        background: Some(iced::Background::Color(theme::COLOR_SURFACE_PANEL)),
+                        border: iced::Border {
+                            color: border_color,
+                            width: 1.0,
+                            radius: 0.0.into(),
+                        },
+                        shadow: iced::Shadow {
+                            color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.75),
+                            offset: iced::Vector::new(0.0, 4.0),
+                            blur_radius: 10.0,
+                        },
+                        ..Default::default()
+                    });
 
-                if self.catalog.is_create_playlist_modal_open {
+                    let toast_layer = container(toast_pill)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::End)
+                        .align_y(Alignment::End)
+                        .padding(Padding {
+                            top: 0.0,
+                            right: 20.0,
+                            bottom: 16.0,
+                            left: 0.0,
+                        });
+
+                    stack![main_area, toast_layer].into()
+                } else {
+                    main_area.into()
+                };
+
+                let is_current_liked = self
+                    .playback
+                    .current_track()
+                    .is_some_and(|t| self.catalog.is_track_favorite(t.id));
+                let is_menu_open = self.catalog.is_playback_track_menu_open();
+
+                let app_layout = column![
+                    main_area,
+                    views::view_playback_bar(&self.playback, is_current_liked, is_menu_open),
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill);
+
+                let app_layout: Element<'_, Message> = if let Some(ref menu_state) =
+                    self.catalog.track_context_menu
+                {
+                    let placement = if menu_state.anchor_above {
+                        views::OverlayPlacement::AbovePoint(menu_state.position)
+                    } else {
+                        views::OverlayPlacement::AtPoint(menu_state.position)
+                    };
+                    let submenu = if menu_state.is_add_to_playlist_open {
+                        Some(views::view_add_to_playlist_submenu(
+                            &self.catalog,
+                            &menu_state.track,
+                        ))
+                    } else {
+                        None
+                    };
+                    let submenu_y_offset =
+                        views::context_menu::add_to_playlist_y_offset(menu_state.include_play_next);
+                    views::overlay_context_menu(
+                        app_layout,
+                        views::view_track_context_menu(&self.catalog, menu_state),
+                        submenu,
+                        placement,
+                        submenu_y_offset,
+                        Message::CloseTrackContextMenu,
+                    )
+                } else {
+                    app_layout.into()
+                };
+
+                if self.catalog.duplicate_track_prompt.is_some() {
+                    views::overlay_modal(
+                        app_layout,
+                        views::playlists::view_duplicate_track_modal(),
+                        Message::CloseDuplicateTrackModal,
+                    )
+                } else if let Some(ref track) = self.catalog.add_to_playlist_modal_track {
+                    views::overlay_modal(
+                        app_layout,
+                        views::playlists::view_all_playlists_modal(&self.catalog, track),
+                        Message::CloseAllPlaylistsModal,
+                    )
+                } else if self.catalog.is_create_playlist_modal_open {
                     views::overlay_modal(
                         app_layout,
                         views::playlists::view_create_playlist_modal(&self.catalog),
@@ -2938,6 +3483,63 @@ impl Neap {
             .style(theme::app_background)
             .into()
     }
+}
+
+fn fetch_playback_cover_task(
+    http: reqwest::Client,
+    track_id: u64,
+    cover_url: String,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            match http.get(&cover_url).send().await {
+                Ok(res) => {
+                    if let Ok(bytes) = res.bytes().await {
+                        tokio::task::spawn_blocking(move || {
+                            image::load_from_memory(&bytes).ok().map(|img| {
+                                let rgba = img.to_rgba8();
+                                let (w, h) = rgba.dimensions();
+                                (w, h, rgba.into_raw())
+                            })
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            }
+        },
+        move |decoded| Message::CoverImageLoaded { track_id, decoded },
+    )
+}
+
+/// Formats the current UTC system time as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`)
+/// for optimistic local recency updates without extra datetime dependencies.
+fn current_utc_iso8601() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
 /// Helper to apply an anti-aliased circular alpha mask directly to raw RGBA pixels.
@@ -2965,4 +3567,47 @@ fn apply_circular_mask(rgba: &mut [u8], width: u32, height: u32) {
             }
         }
     }
+}
+
+async fn fetch_and_decode_cover(
+    http: reqwest::Client,
+    sem: Arc<tokio::sync::Semaphore>,
+    url: String,
+    circular: bool,
+) -> CoverLoadOutcome {
+    let Ok(_permit) = sem.acquire().await else {
+        return CoverLoadOutcome::Failed;
+    };
+
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        if let Ok(res) = http.get(&url).send().await {
+            if res.status().is_success() {
+                if let Ok(bytes) = res.bytes().await {
+                    let decoded = tokio::task::spawn_blocking(move || {
+                        image::load_from_memory(&bytes).ok().map(|img| {
+                            let rgba = img.to_rgba8();
+                            let (w, h) = rgba.dimensions();
+                            let mut raw = rgba.into_raw();
+                            if circular {
+                                apply_circular_mask(&mut raw, w, h);
+                            }
+                            (w, h, raw)
+                        })
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                    if let Some((w, h, raw)) = decoded {
+                        return CoverLoadOutcome::Loaded(w, h, raw);
+                    }
+                }
+            }
+        }
+    }
+
+    CoverLoadOutcome::Failed
 }

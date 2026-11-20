@@ -3,7 +3,7 @@
 //! Stores master volume, audio quality tier, playback repeat/shuffle modes,
 //! collection sort preferences, and window geometry across application restarts.
 
-use api::TidalQualityTier;
+use api::{TidalQualityTier, Track};
 use serde::{Deserialize, Serialize};
 
 use crate::state::{
@@ -69,6 +69,12 @@ pub struct UserSettings {
 
     #[serde(default)]
     pub window_y: Option<i32>,
+
+    #[serde(default)]
+    pub last_track: Option<Track>,
+
+    #[serde(default)]
+    pub last_position_ms: u64,
 }
 
 impl Default for UserSettings {
@@ -86,6 +92,8 @@ impl Default for UserSettings {
             window_height: default_window_height(),
             window_x: None,
             window_y: None,
+            last_track: None,
+            last_position_ms: 0,
         }
     }
 }
@@ -164,10 +172,18 @@ mod tests {
         assert_eq!(s.window_height, 800.0);
         assert_eq!(s.window_x, None);
         assert_eq!(s.window_y, None);
+        assert_eq!(s.last_track, None);
+        assert_eq!(s.last_position_ms, 0);
     }
 
     #[test]
     fn test_user_settings_serde_roundtrip() {
+        let track = Track {
+            id: 98765,
+            title: "Persisted Song".into(),
+            duration: 245,
+            ..Default::default()
+        };
         let s = UserSettings {
             volume: 0.65,
             is_muted: true,
@@ -180,6 +196,8 @@ mod tests {
             window_height: 1000.0,
             window_x: Some(100),
             window_y: Some(200),
+            last_track: Some(track),
+            last_position_ms: 73_500,
             ..Default::default()
         };
 
@@ -199,5 +217,7 @@ mod tests {
         assert_eq!(s.window_width, 1280.0);
         assert_eq!(s.window_height, 800.0);
         assert_eq!(s.albums_sort.0, AlbumSortColumn::DateAdded);
+        assert_eq!(s.last_track, None);
+        assert_eq!(s.last_position_ms, 0);
     }
 }

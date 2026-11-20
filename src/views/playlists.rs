@@ -16,6 +16,7 @@ use crate::views::cards;
 use crate::views::dropdown;
 
 pub const PLAYLISTS_SCROLLABLE_ID: &str = "playlists_scrollable";
+pub const ALL_PLAYLISTS_SEARCH_INPUT_ID: &str = "all_playlists_modal_search_input";
 
 /// Root view dispatcher for the Playlists collection tab.
 pub fn view_playlists<'a>(
@@ -193,13 +194,15 @@ pub fn view_playlist_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message>
 
     let toolbar = view_playlist_toolbar(catalog);
 
-    let scroll_view = scrollable(content_col)
-        .id(iced::widget::scrollable::Id::new(PLAYLISTS_SCROLLABLE_ID))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .direction(theme::slick_scrollable_direction())
-        .style(theme::slick_scrollable)
-        .on_scroll(Message::PlaylistsScrolled);
+    let scroll_view = crate::views::smooth_scroll(
+        scrollable(content_col)
+            .id(iced::widget::scrollable::Id::new(PLAYLISTS_SCROLLABLE_ID))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .direction(theme::slick_scrollable_direction())
+            .style(theme::slick_scrollable)
+            .on_scroll(Message::PlaylistsScrolled),
+    );
 
     let grid_with_error = if let Some(ref err) = catalog.error_message {
         column![
@@ -364,13 +367,15 @@ pub fn view_folder_detail<'a>(
         }
     }
 
-    let scroll_view = scrollable(content_col)
-        .id(iced::widget::scrollable::Id::new(PLAYLISTS_SCROLLABLE_ID))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .direction(theme::slick_scrollable_direction())
-        .style(theme::slick_scrollable)
-        .on_scroll(Message::PlaylistsScrolled);
+    let scroll_view = crate::views::smooth_scroll(
+        scrollable(content_col)
+            .id(iced::widget::scrollable::Id::new(PLAYLISTS_SCROLLABLE_ID))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .direction(theme::slick_scrollable_direction())
+            .style(theme::slick_scrollable)
+            .on_scroll(Message::PlaylistsScrolled),
+    );
 
     let main_view = column![header_row, scroll_view]
         .spacing(16)
@@ -456,7 +461,7 @@ pub fn view_playlist_detail<'a>(
     let mut metadata_col = column![].spacing(6);
 
     metadata_col = metadata_col.push(
-        text("PLAYLIST")
+        text("Playlist")
             .size(10)
             .font(theme::FONT_MONO)
             .color(theme::COLOR_ACCENT_TEAL),
@@ -593,32 +598,31 @@ pub fn view_playlist_detail<'a>(
     } else {
         for (idx, track) in tracks.iter().enumerate() {
             let is_current = current_track_id == Some(track.id);
-            let is_menu_open = catalog.is_track_context_menu_open(track.id);
             let row_btn = view_playlist_track_row(
+                catalog,
                 idx + 1,
                 track,
                 is_current,
-                is_menu_open,
-                title_w,
-                artist_w,
-                album_w,
+                (title_w, artist_w, album_w),
             );
             tracks_col = tracks_col.push(row_btn);
         }
     }
 
-    let detail_scroll = scrollable(
-        column![
-            hero_row,
-            vertical_space().height(Length::Fixed(16.0)),
-            tracks_col
-        ]
-        .spacing(8),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .direction(theme::slick_scrollable_direction())
-    .style(theme::slick_scrollable);
+    let detail_scroll = crate::views::smooth_scroll(
+        scrollable(
+            column![
+                hero_row,
+                vertical_space().height(Length::Fixed(16.0)),
+                tracks_col
+            ]
+            .spacing(8),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .direction(theme::slick_scrollable_direction())
+        .style(theme::slick_scrollable),
+    );
 
     container(
         column![detail_scroll]
@@ -693,14 +697,14 @@ fn sort_table_header_cell<'a>(
 }
 
 fn view_playlist_track_row<'a>(
+    catalog: &'a CatalogState,
     track_num: usize,
     track: &'a Track,
     is_current: bool,
-    is_menu_open: bool,
-    title_w: f32,
-    artist_w: f32,
-    album_w: f32,
+    col_widths: (f32, f32, f32),
 ) -> Element<'a, Message> {
+    let (title_w, artist_w, album_w) = col_widths;
+    let is_menu_open = catalog.is_track_context_menu_open(track.id);
     let num_text = text(format!("{track_num:02}"))
         .size(11)
         .font(theme::FONT_MONO)
@@ -719,15 +723,32 @@ fn view_playlist_track_row<'a>(
             theme::COLOR_TEXT_PRIMARY
         });
 
-    let artist_text = text(theme::truncate_text(track.artist_name(), artist_w, 11.0))
-        .size(11)
-        .font(theme::FONT_MONO)
-        .color(theme::COLOR_TEXT_MUTED);
+    let artist_cell = crate::views::hover_preview::artists_hover_cell(
+        catalog,
+        track.all_artists(),
+        track.artist_name(),
+        artist_w,
+        theme::COLOR_TEXT_SECONDARY,
+        true,
+    );
 
-    let album_text = text(theme::truncate_text(track.album_title(), album_w, 11.0))
-        .size(11)
-        .font(theme::FONT_MONO)
-        .color(theme::COLOR_TEXT_MUTED);
+    let display_album = theme::truncate_text(track.album_title(), album_w, 11.0);
+    let album_obj = track.album.clone().map(|mut album| {
+        if album.artist.is_none() {
+            album.artist = track.artist.clone();
+        }
+        if album.artists.is_empty() {
+            album.artists = track.artists.clone();
+        }
+        album
+    });
+    let album_cell = crate::views::hover_preview::album_hover_cell(
+        catalog,
+        album_obj,
+        display_album,
+        theme::COLOR_TEXT_MUTED,
+        true,
+    );
 
     let duration_text = text(format_duration_secs(track.duration))
         .size(11)
@@ -742,13 +763,15 @@ fn view_playlist_track_row<'a>(
             .width(Length::FillPortion(4))
             .center_y(Length::Fixed(20.0))
             .clip(true),
-        container(artist_text)
+        container(artist_cell)
             .width(Length::FillPortion(3))
-            .center_y(Length::Fixed(20.0))
+            .height(Length::Fill)
+            .center_y(Length::Fill)
             .clip(true),
-        container(album_text)
+        container(album_cell)
             .width(Length::FillPortion(3))
-            .center_y(Length::Fixed(20.0))
+            .height(Length::Fill)
+            .center_y(Length::Fill)
             .clip(true),
         container(duration_text)
             .width(Length::Fixed(50.0))
@@ -762,6 +785,7 @@ fn view_playlist_track_row<'a>(
         left: 16.0,
     })
     .spacing(12)
+    .height(Length::Fill)
     .align_y(Alignment::Center);
 
     let track_clone = track.clone();
@@ -952,4 +976,309 @@ pub fn view_create_folder_modal<'a>(catalog: &'a CatalogState) -> Element<'a, Me
     .style(theme::sort_menu_container);
 
     modal_box.into()
+}
+
+/// Modal dialog listing all user-owned playlists with live title search.
+pub fn view_all_playlists_modal<'a>(
+    catalog: &'a CatalogState,
+    track: &'a Track,
+) -> Element<'a, Message> {
+    let close_btn = with_pointer(
+        button(text("✕").size(12).font(theme::FONT_MONO))
+            .padding(Padding {
+                top: 2.0,
+                right: 6.0,
+                bottom: 2.0,
+                left: 6.0,
+            })
+            .on_press(Message::CloseAllPlaylistsModal)
+            .style(theme::clear_search_button),
+    );
+
+    let header_row = row![
+        icons::icon(icons::ICON_PLAYLIST_ADD, 16.0, theme::COLOR_ACCENT_TEAL),
+        text("Add to playlist")
+            .size(16)
+            .font(theme::FONT_MONO)
+            .color(theme::COLOR_TEXT_PRIMARY)
+            .width(Length::Fill),
+        close_btn,
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let subtitle_str = format!("{} — {}", track.title, track.artists_display());
+    let truncated_subtitle = theme::truncate_text(&subtitle_str, 390.0, 11.0);
+    let subtitle = container(
+        text(truncated_subtitle.clone())
+            .size(11)
+            .font(theme::FONT_MONO)
+            .shaping(theme::text_shaping(&truncated_subtitle))
+            .wrapping(iced::widget::text::Wrapping::None)
+            .color(theme::COLOR_TEXT_SECONDARY),
+    )
+    .width(Length::Fill)
+    .clip(true);
+
+    let search_input = text_input("Search playlists...", &catalog.add_to_playlist_search_query)
+        .id(text_input::Id::new(ALL_PLAYLISTS_SEARCH_INPUT_ID))
+        .on_input(Message::AllPlaylistsModalSearchChanged)
+        .padding(Padding {
+            top: 7.0,
+            right: 8.0,
+            bottom: 7.0,
+            left: 8.0,
+        })
+        .size(11)
+        .font(theme::FONT_MONO)
+        .width(Length::Fill)
+        .style(theme::technical_text_input);
+
+    let mut search_bar_row = row![
+        icons::icon(icons::ICON_SEARCH, 13.0, theme::COLOR_TEXT_MUTED),
+        search_input,
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if !catalog.add_to_playlist_search_query.is_empty() {
+        search_bar_row = search_bar_row.push(with_pointer(
+            button(text("✕").size(10).font(theme::FONT_MONO))
+                .padding(Padding {
+                    top: 4.0,
+                    right: 6.0,
+                    bottom: 4.0,
+                    left: 6.0,
+                })
+                .on_press(Message::AllPlaylistsModalSearchChanged(String::new()))
+                .style(theme::clear_search_button),
+        ));
+    }
+
+    let create_new_btn = with_pointer(
+        button(
+            container(
+                row![
+                    icons::icon(icons::ICON_PLUS, 12.0, theme::COLOR_ACCENT_TEAL),
+                    text("Create new playlist")
+                        .size(11)
+                        .font(theme::FONT_MONO)
+                        .color(theme::COLOR_ACCENT_TEAL),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_y(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(32.0))
+        .padding(Padding {
+            top: 0.0,
+            right: 10.0,
+            bottom: 0.0,
+            left: 10.0,
+        })
+        .on_press(Message::PromptCreatePlaylistWithTrack(track.clone()))
+        .style(theme::context_menu_item_button(true)),
+    );
+
+    let filtered = catalog.filtered_user_playlists();
+    let list_content: Element<'a, Message> =
+        if catalog.is_loading_user_playlists && catalog.user_playlists.is_empty() {
+            container(
+                text("Loading playlists...")
+                    .size(11)
+                    .font(theme::FONT_MONO)
+                    .color(theme::COLOR_TEXT_MUTED),
+            )
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 24.0,
+                right: 0.0,
+                bottom: 24.0,
+                left: 0.0,
+            })
+            .center_x(Length::Fill)
+            .into()
+        } else if catalog.user_playlists.is_empty() {
+            container(
+                text("No playlists yet")
+                    .size(11)
+                    .font(theme::FONT_MONO)
+                    .color(theme::COLOR_TEXT_MUTED),
+            )
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 24.0,
+                right: 0.0,
+                bottom: 24.0,
+                left: 0.0,
+            })
+            .center_x(Length::Fill)
+            .into()
+        } else if filtered.is_empty() {
+            container(
+                text("No matching playlists")
+                    .size(11)
+                    .font(theme::FONT_MONO)
+                    .color(theme::COLOR_TEXT_MUTED),
+            )
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 24.0,
+                right: 0.0,
+                bottom: 24.0,
+                left: 0.0,
+            })
+            .center_x(Length::Fill)
+            .into()
+        } else {
+            let mut rows = column![].spacing(2).width(Length::Fill);
+            for playlist in filtered {
+                let count = playlist.number_of_tracks.unwrap_or(0);
+                let count_label = if count == 1 {
+                    "1 track".to_string()
+                } else {
+                    format!("{count} tracks")
+                };
+                let display_title = theme::truncate_text(&playlist.title, 265.0, 11.0);
+                let shaping = theme::text_shaping(&display_title);
+
+                let item_row = with_pointer(
+                    button(
+                        container(
+                            row![
+                                icons::icon(icons::ICON_PLAYLIST, 12.0, theme::COLOR_TEXT_MUTED),
+                                container(
+                                    text(display_title)
+                                        .size(11)
+                                        .font(theme::FONT_MONO)
+                                        .shaping(shaping)
+                                        .wrapping(iced::widget::text::Wrapping::None),
+                                )
+                                .width(Length::Fill)
+                                .clip(true),
+                                text(count_label)
+                                    .size(10)
+                                    .font(theme::FONT_MONO)
+                                    .color(theme::COLOR_TEXT_MUTED),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                            .width(Length::Fill),
+                        )
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .center_y(Length::Fill),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fixed(34.0))
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 10.0,
+                        bottom: 0.0,
+                        left: 10.0,
+                    })
+                    .on_press(Message::AddTrackToPlaylist {
+                        playlist_uuid: playlist.uuid.clone(),
+                        playlist_title: playlist.title.clone(),
+                        track_id: track.id,
+                        allow_duplicates: false,
+                    })
+                    .style(theme::context_menu_item_button(true)),
+                );
+                rows = rows.push(item_row);
+            }
+
+            crate::views::smooth_scroll(
+                scrollable(rows)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(300.0))
+                    .direction(theme::slick_scrollable_direction())
+                    .style(theme::slick_scrollable),
+            )
+        };
+
+    container(
+        column![
+            header_row,
+            subtitle,
+            search_bar_row,
+            create_new_btn,
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fixed(1.0))
+                .style(theme::horizontal_divider),
+            list_content,
+        ]
+        .spacing(10)
+        .width(Length::Fixed(400.0)),
+    )
+    .padding(20)
+    .style(theme::sort_menu_container)
+    .into()
+}
+
+/// Centered brutalist confirmation modal when adding a track already in the target playlist.
+pub fn view_duplicate_track_modal<'a>() -> Element<'a, Message> {
+    let header = text("Duplicate")
+        .size(16)
+        .font(theme::FONT_MONO)
+        .color(theme::COLOR_TEXT_PRIMARY);
+
+    let body = text("This track is already in your playlist")
+        .size(13)
+        .font(theme::FONT_MONO)
+        .color(theme::COLOR_TEXT_SECONDARY);
+
+    let cancel_btn = with_pointer(
+        button(text("Cancel").size(11).font(theme::FONT_MONO))
+            .padding(Padding {
+                top: 6.0,
+                right: 14.0,
+                bottom: 6.0,
+                left: 14.0,
+            })
+            .on_press(Message::CloseDuplicateTrackModal)
+            .style(theme::secondary_button),
+    );
+
+    let add_anyway_btn = with_pointer(
+        button(
+            text("Add Anyway")
+                .size(11)
+                .font(theme::FONT_MONO)
+                .color(theme::COLOR_BG_BASE),
+        )
+        .padding(Padding {
+            top: 6.0,
+            right: 14.0,
+            bottom: 6.0,
+            left: 14.0,
+        })
+        .on_press(Message::ConfirmAddDuplicateTrack)
+        .style(theme::primary_button),
+    );
+
+    let actions = row![horizontal_space(), cancel_btn, add_anyway_btn]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+    container(
+        column![
+            header,
+            body,
+            vertical_space().height(Length::Fixed(4.0)),
+            actions
+        ]
+        .spacing(12)
+        .width(Length::Fixed(340.0)),
+    )
+    .padding(20)
+    .style(theme::sort_menu_container)
+    .into()
 }

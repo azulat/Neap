@@ -11,17 +11,22 @@ use crate::message::Message;
 use crate::pointer::with_pointer;
 use crate::state::{PlaybackState, RepeatMode};
 use crate::theme;
+use crate::views::context_menu::playback_menu_button_area;
 
 pub const PLAYBACK_BAR_HEIGHT: f32 = 94.0;
 pub const COVER_SIZE: f32 = 57.0;
 
-pub fn view_playback_bar<'a>(playback: &'a PlaybackState) -> Element<'a, Message> {
+pub fn view_playback_bar<'a>(
+    playback: &'a PlaybackState,
+    is_current_liked: bool,
+    is_menu_open: bool,
+) -> Element<'a, Message> {
     let (total_sec, current_sec, title, artist) = if let Some(track) = playback.current_track() {
         (
             track.duration,
             playback.current_position.as_secs().min(track.duration),
             track.title.clone(),
-            track.artist_name().to_string(),
+            track.artists_display(),
         )
     } else {
         (0, 0, "No track selected".to_string(), String::new())
@@ -52,25 +57,98 @@ pub fn view_playback_bar<'a>(playback: &'a PlaybackState) -> Element<'a, Message
         .into()
     };
 
-    // Left section (Now playing track info)
-    let display_title = theme::truncate_text(&title, 260.0, 12.0);
-    let display_artist = theme::truncate_text(&artist, 260.0, 11.0);
+    // Left section (Now playing track info + Heart & More options actions)
+    let title_budget = if playback.current_track().is_some() {
+        190.0
+    } else {
+        260.0
+    };
+    let display_title = theme::truncate_text(&title, title_budget, 12.0);
+    let display_artist = theme::truncate_text(&artist, 250.0, 11.0);
+
+    let title_shaping = theme::text_shaping(&display_title);
+    let artist_shaping = theme::text_shaping(&display_artist);
+
+    let title_text = container(
+        text(display_title)
+            .size(12)
+            .font(theme::FONT_MONO)
+            .shaping(title_shaping)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .color(theme::COLOR_TEXT_PRIMARY),
+    )
+    .clip(true);
+
+    let title_row: Element<'a, Message> = if let Some(track) = playback.current_track() {
+        let (heart_svg, heart_color) = if is_current_liked {
+            (icons::ICON_HEART_FILLED, theme::COLOR_ACCENT_TEAL)
+        } else {
+            (icons::ICON_HEART, theme::COLOR_TEXT_MUTED)
+        };
+
+        let heart_btn = with_pointer(
+            button(
+                container(icons::icon(heart_svg, 12.0, heart_color))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill),
+            )
+            .width(Length::Fixed(22.0))
+            .height(Length::Fixed(22.0))
+            .padding(0)
+            .on_press(Message::ToggleFavoriteTrack(track.id))
+            .style(theme::heart_button(is_current_liked)),
+        );
+
+        let (more_color, more_style): (
+            iced::Color,
+            fn(&iced::Theme, button::Status) -> button::Style,
+        ) = if is_menu_open {
+            (theme::COLOR_ACCENT_TEAL, theme::accent_ghost_button)
+        } else {
+            (theme::COLOR_TEXT_MUTED, theme::ghost_button)
+        };
+
+        let more_btn_inner = with_pointer(
+            button(
+                container(icons::icon(icons::ICON_MORE, 13.0, more_color))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill),
+            )
+            .width(Length::Fixed(22.0))
+            .height(Length::Fixed(22.0))
+            .padding(0)
+            // Left click is intercepted by PlaybackMenuButtonArea with exact layout coords;
+            // keeping `on_press` active enables normal hover styling on the button.
+            .on_press(Message::OpenPlaybackTrackMenu {
+                track: track.clone(),
+                position: iced::Point::new(120.0, 700.0),
+            })
+            .style(more_style),
+        );
+
+        let more_btn = playback_menu_button_area(more_btn_inner, track.clone());
+
+        row![title_text, heart_btn, more_btn]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        title_text.into()
+    };
 
     let left_section = row![
         cover_element,
         column![
-            container(
-                text(display_title)
-                    .size(12)
-                    .font(theme::FONT_MONO)
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .color(theme::COLOR_TEXT_PRIMARY)
-            )
-            .clip(true),
+            title_row,
             container(
                 text(display_artist)
                     .size(11)
                     .font(theme::FONT_MONO)
+                    .shaping(artist_shaping)
                     .wrapping(iced::widget::text::Wrapping::None)
                     .color(theme::COLOR_TEXT_SECONDARY)
             )

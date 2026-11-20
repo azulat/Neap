@@ -28,10 +28,10 @@ impl AudioQuality {
 impl std::fmt::Display for AudioQuality {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Low => write!(f, "LOW"),
-            Self::High => write!(f, "HIGH"),
-            Self::Lossless => write!(f, "FLAC"),
-            Self::HiResLossless => write!(f, "HI-RES"),
+            Self::Low => write!(f, "Low"),
+            Self::High => write!(f, "High"),
+            Self::Lossless => write!(f, "Lossless"),
+            Self::HiResLossless => write!(f, "Hi-Res"),
         }
     }
 }
@@ -48,9 +48,9 @@ pub enum TidalQualityTier {
 impl TidalQualityTier {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Low => "LOW",
-            Self::High => "HIGH",
-            Self::Max => "MAX",
+            Self::Low => "Low",
+            Self::High => "High",
+            Self::Max => "Max",
         }
     }
 
@@ -88,6 +88,33 @@ impl Artist {
                 p.replace('-', "/")
             )
         })
+    }
+}
+
+fn join_artists_display(primary: Option<&Artist>, list: &[Artist]) -> String {
+    let names: Vec<&str> = list
+        .iter()
+        .map(|a| a.name.as_str())
+        .filter(|n| !n.is_empty())
+        .collect();
+    if !names.is_empty() {
+        names.join(", ")
+    } else if let Some(a) = primary {
+        if !a.name.is_empty() {
+            a.name.clone()
+        } else {
+            "Unknown Artist".to_string()
+        }
+    } else {
+        "Unknown Artist".to_string()
+    }
+}
+
+fn collect_all_artists(primary: Option<&Artist>, list: &[Artist]) -> Vec<Artist> {
+    if !list.is_empty() {
+        list.to_vec()
+    } else {
+        primary.cloned().into_iter().collect()
     }
 }
 
@@ -140,6 +167,16 @@ impl Album {
         } else {
             "Unknown Artist"
         }
+    }
+
+    /// Formats all credited artists joined by `, `, falling back to [`Self::artist_name`].
+    pub fn artists_display(&self) -> String {
+        join_artists_display(self.artist.as_ref(), &self.artists)
+    }
+
+    /// Returns all credited artists in order, falling back to `self.artist` when `artists` is empty.
+    pub fn all_artists(&self) -> Vec<Artist> {
+        collect_all_artists(self.artist.as_ref(), &self.artists)
     }
 
     /// Extracts the 4-digit release year ("YYYY") from ISO date "YYYY-MM-DD".
@@ -197,6 +234,16 @@ impl Track {
         } else {
             "Unknown Artist"
         }
+    }
+
+    /// Formats all credited artists joined by `, `, falling back to [`Self::artist_name`].
+    pub fn artists_display(&self) -> String {
+        join_artists_display(self.artist.as_ref(), &self.artists)
+    }
+
+    /// Returns all credited artists in order, falling back to `self.artist` when `artists` is empty.
+    pub fn all_artists(&self) -> Vec<Artist> {
+        collect_all_artists(self.artist.as_ref(), &self.artists)
     }
 
     pub fn album_title(&self) -> &str {
@@ -854,5 +901,56 @@ mod tests {
             global.playlists.unwrap().items[0].title,
             "Best of Radiohead"
         );
+    }
+
+    #[test]
+    fn test_artists_display_joins_multiple_artists() {
+        let a1 = Artist {
+            id: 1,
+            name: "Daft Punk".into(),
+            picture: None,
+        };
+        let a2 = Artist {
+            id: 2,
+            name: "Pharrell Williams".into(),
+            picture: None,
+        };
+        let track = Track {
+            id: 10,
+            title: "Get Lucky".into(),
+            duration: 248,
+            artist: Some(a1.clone()),
+            artists: vec![a1.clone(), a2.clone()],
+            ..Default::default()
+        };
+        assert_eq!(track.artists_display(), "Daft Punk, Pharrell Williams");
+
+        let single_album = Album {
+            id: 20,
+            title: "Discovery".into(),
+            cover: None,
+            artist: Some(a1),
+            artists: vec![],
+            release_date: Some("2001-03-12".into()),
+            number_of_tracks: None,
+            duration: None,
+            audio_quality: None,
+            media_metadata: None,
+            explicit: false,
+            album_type: None,
+        };
+        assert_eq!(single_album.artists_display(), "Daft Punk");
+    }
+
+    #[test]
+    fn test_quality_labels_avoid_all_caps() {
+        assert_eq!(TidalQualityTier::Low.label(), "Low");
+        assert_eq!(TidalQualityTier::High.label(), "High");
+        assert_eq!(TidalQualityTier::Max.label(), "Max");
+
+        assert_eq!(AudioQuality::Low.to_string(), "Low");
+        assert_eq!(AudioQuality::High.to_string(), "High");
+        assert_eq!(AudioQuality::Lossless.to_string(), "Lossless");
+        assert_eq!(AudioQuality::HiResLossless.to_string(), "Hi-Res");
     }
 }

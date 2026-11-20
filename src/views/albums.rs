@@ -241,13 +241,15 @@ pub fn view_album_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
 
     let toolbar = view_album_toolbar(catalog);
 
-    let scroll_view = scrollable(content_col)
-        .id(iced::widget::scrollable::Id::new(ALBUMS_SCROLLABLE_ID))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .direction(theme::slick_scrollable_direction())
-        .style(theme::slick_scrollable)
-        .on_scroll(Message::AlbumsScrolled);
+    let scroll_view = crate::views::smooth_scroll(
+        scrollable(content_col)
+            .id(iced::widget::scrollable::Id::new(ALBUMS_SCROLLABLE_ID))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .direction(theme::slick_scrollable_direction())
+            .style(theme::slick_scrollable)
+            .on_scroll(Message::AlbumsScrolled),
+    );
 
     let grid_with_error = if let Some(ref err) = catalog.error_message {
         column![
@@ -458,30 +460,21 @@ pub fn view_album_detail<'a>(
         .spacing(10)
         .align_x(Alignment::Start);
 
-    let artist_header_btn: Element<'a, Message> = if let Some(ref artist) = album
-        .artist
-        .clone()
-        .or_else(|| album.artists.first().cloned())
-        .or_else(|| catalog.album_tracks.first().and_then(|t| t.artist.clone()))
-        .or_else(|| {
-            catalog
-                .album_tracks
-                .first()
-                .and_then(|t| t.artists.first().cloned())
-        }) {
-        with_pointer(
-            button(text(album.artist_name()).size(13).font(theme::FONT_MONO))
-                .padding(0)
-                .on_press(Message::SelectArtist(artist.clone()))
-                .style(theme::table_link_button(theme::COLOR_ACCENT_TEAL)),
-        )
+    let header_artists = if !album.artists.is_empty() {
+        album.artists.clone()
+    } else if let Some(ref a) = album.artist {
+        vec![a.clone()]
+    } else if let Some(first_track) = catalog.album_tracks.first() {
+        first_track.all_artists()
     } else {
-        text(album.artist_name())
-            .size(13)
-            .font(theme::FONT_MONO)
-            .color(theme::COLOR_ACCENT_TEAL)
-            .into()
+        Vec::new()
     };
+    let artist_header_btn = crate::views::hover_preview::artists_inline_links(
+        header_artists,
+        album.artists_display(),
+        13,
+        theme::COLOR_ACCENT_TEAL,
+    );
 
     let album_info = column![
         text(&album.title)
@@ -586,7 +579,6 @@ pub fn view_album_detail<'a>(
             let is_menu_open = catalog.is_track_context_menu_open(track.id);
             let dur_str = format_duration_secs(track.duration);
             let display_title = theme::truncate_text(&track.title, title_w, 12.0);
-            let display_artist = theme::truncate_text(track.artist_name(), artist_w, 11.0);
 
             if has_multiple_discs && catalog.album_tracks_sort.is_none() {
                 if let Some(vol) = track.volume_number {
@@ -612,34 +604,14 @@ pub fn view_album_detail<'a>(
                 }
             }
 
-            let artist_cell: Element<'a, Message> = if let Some(ref artist) = track
-                .artist
-                .clone()
-                .or_else(|| track.artists.first().cloned())
-            {
-                with_pointer(
-                    button(
-                        text(display_artist)
-                            .size(11)
-                            .font(theme::FONT_MONO)
-                            .wrapping(iced::widget::text::Wrapping::None),
-                    )
-                    .padding(0)
-                    .on_press_maybe(
-                        (!is_tracks_loading).then_some(Message::SelectArtist(artist.clone())),
-                    )
-                    .style(theme::table_link_button(maybe_dim(
-                        theme::COLOR_TEXT_SECONDARY,
-                    ))),
-                )
-            } else {
-                text(display_artist)
-                    .size(11)
-                    .font(theme::FONT_MONO)
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .color(maybe_dim(theme::COLOR_TEXT_SECONDARY))
-                    .into()
-            };
+            let artist_cell = crate::views::hover_preview::artists_hover_cell(
+                catalog,
+                track.all_artists(),
+                track.artist_name(),
+                artist_w,
+                maybe_dim(theme::COLOR_TEXT_SECONDARY),
+                !is_tracks_loading,
+            );
 
             let track_num = track.track_number.unwrap_or((idx + 1) as u32);
 
@@ -698,7 +670,8 @@ pub fn view_album_detail<'a>(
                 .clip(true)
                 .width(Length::FillPortion(5)),
                 container(artist_cell)
-                    .center_y(Length::Fixed(20.0))
+                    .height(Length::Fill)
+                    .center_y(Length::Fill)
                     .clip(true)
                     .width(Length::FillPortion(4)),
                 text(dur_str)
@@ -717,6 +690,7 @@ pub fn view_album_detail<'a>(
                     .width(Length::Fixed(60.0)),
             ]
             .spacing(12)
+            .height(Length::Fill)
             .align_y(Alignment::Center);
 
             let row_btn = button(
@@ -748,11 +722,13 @@ pub fn view_album_detail<'a>(
         .spacing(14)
         .width(Length::Fill);
 
-    let scroll_body = scrollable(body_col)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .direction(theme::slick_scrollable_direction())
-        .style(theme::slick_scrollable);
+    let scroll_body = crate::views::smooth_scroll(
+        scrollable(body_col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .direction(theme::slick_scrollable_direction())
+            .style(theme::slick_scrollable),
+    );
 
     let main_content = column![scroll_body]
         .spacing(14)

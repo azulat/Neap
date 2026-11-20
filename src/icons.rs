@@ -59,6 +59,8 @@ pub const ICON_FOLDER_ADD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" vie
 
 pub const ICON_PLAYLIST_ADD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="15" y2="6"/><line x1="3" y1="12" x2="11" y2="12"/><line x1="3" y1="18" x2="11" y2="18"/><line x1="18" y1="9" x2="18" y2="15"/><line x1="15" y1="12" x2="21" y2="12"/></svg>"#;
 
+pub const ICON_MORE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>"#;
+
 /// Retrieve or create a shared, immutable SVG handle (Flyweight pattern).
 pub fn cached_handle(svg_str: &'static str) -> Handle {
     match svg_str {
@@ -218,6 +220,12 @@ pub fn cached_handle(svg_str: &'static str) -> Handle {
                 .get_or_init(|| Handle::from_memory(ICON_PLAYLIST_ADD.as_bytes()))
                 .clone()
         }
+        ICON_MORE => {
+            static HANDLE: OnceLock<Handle> = OnceLock::new();
+            HANDLE
+                .get_or_init(|| Handle::from_memory(ICON_MORE.as_bytes()))
+                .clone()
+        }
         _ => Handle::from_memory(svg_str.as_bytes()),
     }
 }
@@ -263,6 +271,7 @@ mod tests {
             ICON_FOLDER,
             ICON_FOLDER_ADD,
             ICON_PLAYLIST_ADD,
+            ICON_MORE,
         ];
 
         for icon_str in all_icons {

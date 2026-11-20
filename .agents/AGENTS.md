@@ -26,14 +26,15 @@ Neap/
 │   └── AGENTS.md        # Architecture, conventions, and guidelines
 ├── Cargo.toml           # Root package ([package] neap) + [workspace]
 ├── src/
-│   ├── main.rs          # Application bootstrap & runtime configuration (< 60 lines)
+│   ├── main.rs          # Application bootstrap & runtime configuration
 │   ├── app.rs           # Neap application coordinator (The Elm Architecture MVU)
 │   ├── message.rs       # Strongly typed UI messages
 │   ├── icons.rs         # Flyweight cached SVG icons
 │   ├── pointer.rs       # Pointer cursor wrapper widget with full transparent delegation
 │   ├── platform/        # Platform-specific optimizations (Win32 modal drag filter)
+│   ├── storage/         # OS-agnostic config paths, atomic writes, and persisted UserSettings
 │   ├── state/           # Domain state machines (queue, playback, catalog, auth)
-│   ├── views/           # Modular stateless view components (playback_bar, collection, favorites, albums, sidebar, auth)
+│   ├── views/           # Modular stateless view components & widgets (playback_bar, collection, favorites, albums, artists, playlists, search, sidebar, auth, context_menu, hover_preview, overlay, smooth_scroll)
 │   └── theme.rs         # Technical Brutalism design tokens & widget styles
 ├── api/                 # Crate: HTTP client, OAuth 2.0 Device Flow, Tidal endpoints, Serde models
 │   ├── Cargo.toml
@@ -117,7 +118,7 @@ See [`docs/STYLE_GUIDE.md`](../docs/STYLE_GUIDE.md) for full token definitions, 
 * **Backgrounds:** Pitch-black OLED (`#000000`) base, `#080808` panels.
 * **Accent:** Studio Teal (`#00BFA5`).
 * **Geometry:** Strict `0px` to `2px` border radius (sharp, technical rack-mount studio aesthetic).
-* **Typography:** `M PLUS 1 Code` for ultra-clean, lightweight technical monospace layout with complete Japanese (Hiragana, Katakana, Kanji) and Latin Unicode coverage.
+* **Typography:** `WenQuanYi Micro Hei Mono` (embedded TTC) for ultra-clean, lightweight technical monospace layout with Latin, Cyrillic, Japanese, and Chinese Unicode coverage.
 * **Layout:** 3-zone classic architecture (Left Sidebar, Scrollable Content, Fixed Bottom Playback Bar).
 
 ### Key Layout & Sizing Invariants:
@@ -141,6 +142,9 @@ See [`docs/STYLE_GUIDE.md`](../docs/STYLE_GUIDE.md) for full token definitions, 
      - Spacing: `8.0 px` gap between buttons, exactly matching the `240.0 px` width of the album art (`116 + 8 + 116 = 240`).
 5. **Section Typography Hierarchy:**
    * `Tracks` and `Albums` section headers are styled at `22 pt` (bold, `#EDEDED`) to establish clear hierarchy over table rows and cards.
+6. **No All-Uppercase UI Text Invariant:**
+   * Never render user-facing UI text in ALL CAPS (labels, status messages, error banners, badges, buttons, or headers), and never apply `.to_uppercase()` / `.to_ascii_uppercase()` to UI strings or catalog metadata.
+   * Use natural Title Case or Sentence case for UI copy and preserve original catalog casing as returned by Tidal.
 
 ---
 
@@ -201,38 +205,43 @@ See [`docs/STYLE_GUIDE.md`](../docs/STYLE_GUIDE.md) for full token definitions, 
      - 3-state repeat mode (`Off`, `All`, `Once`). `RepeatMode::Once` seamlessly re-triggers the current track upon natural end, but allows manual skip forward via `NextTrack`.
 
 2. **Decoupled Stateless Views (`src/views/`):**
-   * All view modules (`playback_bar.rs`, `collection.rs`, `favorites.rs`, `albums.rs`, `artists.rs`, `sidebar.rs`, `auth.rs`, `search.rs`) are pure functions taking read-only state references and emitting strongly-typed `Message`s from `src/message.rs`.
-   * `collection.rs` unifies library navigation under a single `Collection` header with a horizontal tab nav (`Tracks`, `Albums`, `Artists` enabled). Active tab renders a flat 2px Studio Teal underline indicator; unimplemented tabs are dimmed (`COLOR_TEXT_DISABLED`).
+   * All view modules (`playback_bar.rs`, `collection.rs`, `favorites.rs`, `albums.rs`, `artists.rs`, `playlists.rs`, `search.rs`, `sidebar.rs`, `auth.rs`, `context_menu.rs`, `hover_preview.rs`, `overlay.rs`, `smooth_scroll.rs`) are pure view functions or focused wrapper widgets taking read-only state references and emitting strongly-typed `Message`s from `src/message.rs`.
+   * `collection.rs` unifies library navigation under a single `Collection` header with a horizontal tab nav (`Tracks`, `Albums`, `Artists`, `Playlists` enabled). Active tab renders a flat 2px Studio Teal underline indicator; unimplemented tabs are dimmed (`COLOR_TEXT_DISABLED`).
+   * `search.rs` renders global catalog search across 5 virtualized tabs: `Top results` (horizontal `64x64 px` cards interleaved across categories), `Albums`, `Tracks` (no `#` column, inline favorite hearts, clickable multi-artist & album hover links), `Artists`, and `Playlists`, with infinite scroll pagination (`SEARCH_PAGE_SIZE = 50`), `request_id` stale-response dropping, and active-tab sliding-window cover caching.
+   * `hover_preview.rs` renders floating `120x120 px` square album covers and circular artist portraits on full-height row-cell hover across all track tables, backed by bounded FIFO caches (`MAX_HOVER_CACHED_COVERS = 24`) and on-demand `TidalClient::get_artist` lookup.
+   * `smooth_scroll.rs` wraps every `scrollable` in the app to smoothly interpolate discrete `ScrollDelta::Lines` wheel ticks via `window::Event::RedrawRequested` (0% CPU at idle, 1:1 touchpad `ScrollDelta::Pixels` passthrough, instant momentum cancellation on reversal, drag, `snap_to`, or overlays).
+   * `context_menu.rs` & `overlay.rs` share track actions across grid right-click menus and the bottom playback bar `...` popup (`OverlayPlacement::AbovePoint`, omitting `Play next`), including a viewport-safe adjacent `Add to playlist` submenu (`Create new playlist`, `Show all playlists`, top 8 recent user playlists), searchable `All Playlists` modal, and `Duplicate` confirmation modal (`Cancel` / `Add Anyway`).
    * `artists.rs` provides:
      - `view_artist_grid`: Responsive grid of circular artist avatars and centered names with virtualized sliding-window cover caching and infinite pagination.
      - `view_artist_detail`: Profile header with large circular avatar, sanitized biography, Popular Tracks 4-column table (`#`, `Title`, `Album`, `Duration`), and Discography album grid sorted by release date descending (showing title and year, omitting redundant artist name).
-   * Transport controls in `playback_bar.rs` are centered and symmetric: `[Shuffle] [Prev] [Play/Pause] [Next] [Repeat]`.
-   * The progress slider is constrained to a centered 50% max-width container (700 px maximum) with 25% margins.
+   * `playback_bar.rs` renders centered symmetric transport controls (`[Shuffle] [Prev] [Play/Pause] [Next] [Repeat]`), a `700 px` max-width progress slider, multi-artist metadata (`artists_display()`), and inline favorite heart + `...` menu buttons to the right of the current track title.
    * Favorite tracks rows in `favorites.rs` do not render trailing or prefix arrows (no `~>`), highlighting only the track number and title in Studio Teal.
    * Table headers in `favorites.rs` render interactive sortable columns (`Title`, `Artist`, `Album`, `Date added`, `Duration`) with direction indicator arrows.
    * Album detail in `albums.rs` renders high-resolution cover art (240x240 px) and dual Play / Shuffle action buttons, cleanly taking over the viewport with Back navigation returning to `Collection > Albums` or `ArtistDetail`.
 
-3. **Flyweight Vector Icons (`src/icons.rs`):**
+3. **Persistence & Graceful Exit (`src/storage/settings.rs`):**
+   * `UserSettings` atomically persists volume, mute state, quality tier, shuffle/repeat modes, library sort columns/directions, window geometry, and the last played track + exact millisecond offset (`last_track`, `last_position_ms`).
+   * `main.rs` sets `exit_on_close_request: false` so `Message::WindowCloseRequested` synchronously flushes final playback state and stops audio cleanly before exiting; active playback also persists throttled checkpoints every 5 seconds and immediately on track change, pause, or seek.
+   * On launch, the saved track, cover art, and offset restore in `Stopped` state (no unsolicited auto-play) and resume directly at the saved offset when Play is pressed.
+
+4. **Flyweight Vector Icons (`src/icons.rs`):**
    * Static SVG handles are cached with `OnceLock<Handle>` in `cached_handle` to avoid heap allocations and XML re-parsing on every UI render pass.
 
-4. **Transparent Cursor Delegation (`src/pointer.rs`):**
+5. **Transparent Cursor Delegation (`src/pointer.rs`):**
    * `WithPointer` wraps interactive widgets and delegates `tag()`, `state()`, and `overlay()` directly to the underlying element, guaranteeing transparent overlay, popup, and tooltip rendering.
 
 ---
 
 ## 11. Next Session Roadmap & Future Work
 
-1. **Search View Implementation (`src/views/search.rs`):**
-   * Connect text input widget to search query state.
-   * Add debounced Tidal search API requests via `client.search_tracks(query, limit)`.
-   * Render search results in the standardized brutalist track table.
-
-2. **Playlists View Implementation (`src/views/playlists.rs`):**
-   * Fetch user playlists via Tidal API (`/v1/users/{id}/playlists` or `/v1/playlists`).
-   * Add playlist selector card grid / list and playlist track viewer.
-
-3. **Audio Quality Configuration Menu:**
+1. **Audio Quality Configuration Menu:**
    * Expand the playback bar quality button into a technical brutalist popup/popover menu with bit-depth, sample rate info, and preferred streaming tier selector.
 
-4. **User Preferences & Persistence:**
-   * Persist user volume, shuffle state, repeat mode, and library sort column / direction across restarts into a local configuration store.
+2. **Playback Queue Drawer & Up Next Management:**
+   * Add a toggleable queue panel showing the current queue, allowing users to inspect, reorder, or remove upcoming tracks.
+
+3. **Playlist Track Management:**
+   * Add removing tracks from user-owned playlists and editing playlist titles/descriptions.
+
+4. **Remaining Collection Tabs:**
+   * Implement `Mixes & Radio` and `Videos` collection tabs.

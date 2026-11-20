@@ -78,7 +78,7 @@ fn view_search_bar<'a>(query: &'a str) -> Element<'a, Message> {
     if !query.is_empty() {
         let clear_btn = with_pointer(
             button(
-                text("[X]")
+                text("✕")
                     .size(11)
                     .font(theme::FONT_MONO)
                     .color(theme::COLOR_TEXT_MUTED),
@@ -169,7 +169,7 @@ fn view_search_content<'a>(
 ) -> Element<'a, Message> {
     if catalog.search.is_loading {
         return container(
-            text("SEARCHING TIDAL CATALOG...")
+            text("Searching Tidal catalog...")
                 .size(12)
                 .font(theme::FONT_MONO)
                 .color(theme::COLOR_ACCENT_TEAL),
@@ -182,7 +182,7 @@ fn view_search_content<'a>(
 
     if let Some(ref err) = catalog.search.error {
         let err_box = column![
-            text("SEARCH ERROR")
+            text("Search error")
                 .size(13)
                 .font(theme::FONT_MONO)
                 .color(theme::COLOR_ACCENT_TEAL),
@@ -240,7 +240,7 @@ fn view_search_content<'a>(
     }
 
     match catalog.search.active_tab {
-        SearchTab::All => view_search_all_results(&catalog.search.all_items, current_track_id),
+        SearchTab::All => view_search_all_results(catalog, current_track_id),
         SearchTab::Albums => view_search_albums_grid(catalog),
         SearchTab::Tracks => {
             view_search_tracks_table(&catalog.search.tracks, current_track_id, catalog)
@@ -250,197 +250,289 @@ fn view_search_content<'a>(
     }
 }
 
-/// Standardized uniform row layout for the "All" search tab.
-fn view_search_all_results<'a>(
-    items: &'a [SearchItem],
-    current_track_id: Option<u64>,
-) -> Element<'a, Message> {
-    let header = container(
-        row![
-            text("TYPE")
-                .size(11)
-                .font(theme::FONT_MONO)
-                .color(theme::COLOR_TEXT_MUTED)
-                .width(Length::Fixed(76.0)),
-            text("TITLE")
-                .size(11)
-                .font(theme::FONT_MONO)
-                .color(theme::COLOR_TEXT_MUTED)
-                .width(Length::FillPortion(4)),
-            text("CREATOR / ARTIST")
-                .size(11)
-                .font(theme::FONT_MONO)
-                .color(theme::COLOR_TEXT_MUTED)
-                .width(Length::FillPortion(3)),
-            text("CONTEXT / ALBUM")
-                .size(11)
-                .font(theme::FONT_MONO)
-                .color(theme::COLOR_TEXT_MUTED)
-                .width(Length::FillPortion(3)),
-            text("META")
-                .size(11)
-                .font(theme::FONT_MONO)
-                .color(theme::COLOR_TEXT_MUTED)
-                .align_x(Alignment::End)
-                .width(Length::Fixed(76.0)),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    )
-    .padding(Padding {
-        top: 0.0,
-        right: 12.0,
-        bottom: 8.0,
-        left: 12.0,
-    });
-
-    let mut items_col = column![header].spacing(2);
-
-    for item in items {
-        let (badge_color, is_playing, on_press_msg, maybe_track) = match item {
-            SearchItem::Track(t) => {
-                let playing = current_track_id == Some(t.id);
-                (
-                    theme::COLOR_ACCENT_TEAL,
-                    playing,
-                    Message::PlayTrack(t.clone()),
-                    Some(t.clone()),
-                )
-            }
-            SearchItem::Album(a) => (
-                theme::COLOR_TEXT_PRIMARY,
-                false,
-                Message::SelectAlbum(a.clone()),
-                None,
-            ),
-            SearchItem::Artist(ar) => (
-                iced::Color::from_rgb(0.35, 0.70, 1.0),
-                false,
-                Message::SelectArtist(ar.clone()),
-                None,
-            ),
-            SearchItem::Playlist(p) => (
-                iced::Color::from_rgb(1.0, 0.75, 0.2),
-                false,
-                Message::SelectPlaylist(p.clone()),
-                None,
-            ),
-        };
-
-        let badge = container(
-            text(format!("[{}]", item.item_type_label()))
-                .size(10)
-                .font(theme::FONT_MONO)
-                .color(badge_color),
-        )
-        .width(Length::Fixed(76.0))
-        .center_y(Length::Fixed(20.0));
-
-        let title_cell = container(
-            text(item.title())
-                .size(12)
-                .font(theme::FONT_MONO)
-                .color(if is_playing {
-                    theme::COLOR_ACCENT_TEAL
-                } else {
-                    theme::COLOR_TEXT_PRIMARY
-                })
-                .wrapping(iced::widget::text::Wrapping::None),
-        )
-        .center_y(Length::Fixed(20.0))
-        .clip(true)
-        .width(Length::FillPortion(4));
-
-        let creator_cell = container(
-            text(item.creator())
-                .size(11)
-                .font(theme::FONT_MONO)
-                .color(theme::COLOR_TEXT_MUTED)
-                .wrapping(iced::widget::text::Wrapping::None),
-        )
-        .center_y(Length::Fixed(20.0))
-        .clip(true)
-        .width(Length::FillPortion(3));
-
-        let context_cell = container(
-            text(item.context_info())
-                .size(11)
-                .font(theme::FONT_MONO)
-                .color(theme::COLOR_TEXT_MUTED)
-                .wrapping(iced::widget::text::Wrapping::None),
-        )
-        .center_y(Length::Fixed(20.0))
-        .clip(true)
-        .width(Length::FillPortion(3));
-
-        let meta_cell = container(
-            text(item.meta_info())
-                .size(11)
-                .font(theme::FONT_MONO)
-                .color(theme::COLOR_TEXT_MUTED)
-                .align_x(Alignment::End)
-                .wrapping(iced::widget::text::Wrapping::None),
-        )
-        .center_y(Length::Fixed(20.0))
-        .clip(true)
-        .width(Length::Fixed(76.0));
-
-        let row_content = row![badge, title_cell, creator_cell, context_cell, meta_cell]
-            .spacing(12)
-            .align_y(Alignment::Center);
-
-        let row_btn = button(
-            container(row_content)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_y(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fixed(38.0))
-        .padding(Padding {
-            top: 0.0,
-            right: 12.0,
-            bottom: 0.0,
-            left: 12.0,
-        })
-        .on_press(on_press_msg)
-        .style(theme::track_row_button(is_playing, false));
-
-        let row_element: Element<'a, Message> = if let Some(tr) = maybe_track {
-            track_context_menu_area(with_pointer(row_btn), tr)
-        } else {
-            with_pointer(row_btn)
-        };
-
-        items_col = items_col.push(row_element);
-    }
-
-    scrollable(container(items_col).width(Length::Fill).padding(Padding {
-        top: 4.0,
-        right: 0.0,
-        bottom: 24.0,
-        left: 0.0,
-    }))
-    .id(iced::widget::scrollable::Id::new(SEARCH_SCROLLABLE_ID))
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::slick_scrollable)
-    .into()
+fn visible_row_window(
+    scroll_y: f32,
+    viewport_h: f32,
+    row_stride: f32,
+    total_rows: usize,
+    buf_above: usize,
+    buf_below: usize,
+) -> (usize, usize) {
+    let effective_h = if viewport_h > 0.0 { viewport_h } else { 800.0 };
+    let first_visible = (scroll_y / row_stride).floor() as usize;
+    let visible_rows = ((effective_h / row_stride).ceil() as usize).max(1);
+    let start_row = first_visible.saturating_sub(buf_above).min(total_rows);
+    let end_row = (first_visible + visible_rows + buf_below).min(total_rows);
+    (start_row, end_row)
 }
 
-/// 6-Column brutalist track table for Search > Tracks (matches Collection > Tracks format).
+fn wrap_search_scrollable<'a>(
+    mut content_col: iced::widget::Column<'a, Message>,
+    is_loading_more: bool,
+    loading_label: &'static str,
+) -> Element<'a, Message> {
+    if is_loading_more {
+        content_col = content_col.push(
+            container(
+                text(loading_label)
+                    .size(11)
+                    .font(theme::FONT_MONO)
+                    .color(theme::COLOR_TEXT_MUTED),
+            )
+            .padding(Padding {
+                top: 10.0,
+                right: 0.0,
+                bottom: 10.0,
+                left: 0.0,
+            }),
+        );
+    }
+
+    crate::views::smooth_scroll(
+        scrollable(container(content_col).width(Length::Fill).padding(Padding {
+            top: 4.0,
+            right: theme::SCROLLBAR_GUTTER,
+            bottom: 24.0,
+            left: 0.0,
+        }))
+        .id(iced::widget::scrollable::Id::new(SEARCH_SCROLLABLE_ID))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .direction(theme::slick_scrollable_direction())
+        .style(theme::slick_scrollable)
+        .on_scroll(Message::SearchScrolled),
+    )
+}
+
+/// Horizontal card layout for the "Top results" search tab.
+/// Each card places the item's image on the left (circular for artists, square for tracks/albums/playlists)
+/// and the title plus structured metadata on the right.
+fn view_search_all_results<'a>(
+    catalog: &'a CatalogState,
+    current_track_id: Option<u64>,
+) -> Element<'a, Message> {
+    const IMAGE_SIZE: f32 = 64.0;
+    const CARD_HEIGHT: f32 = 84.0;
+    const CARD_PADDING: f32 = 10.0;
+    const CARD_GAP: f32 = 12.0;
+
+    let content_width = (catalog.window_width - 210.0 - 48.0 - theme::SCROLLBAR_GUTTER).max(360.0);
+    let cols = catalog.calculate_search_top_grid_cols();
+    let card_width = (content_width - (cols.saturating_sub(1) as f32 * CARD_GAP)) / cols as f32;
+    let text_max_w = (card_width - IMAGE_SIZE - CARD_PADDING * 2.0 - 16.0).max(80.0);
+
+    let total_items = catalog.search.all_items.len();
+    let total_rows = total_items.div_ceil(cols);
+    let row_stride = CARD_HEIGHT + CARD_GAP;
+    let (start_row, end_row) = visible_row_window(
+        catalog.search.scroll_y,
+        catalog.search.viewport_height,
+        row_stride,
+        total_rows,
+        1,
+        2,
+    );
+
+    let mut grid_col = column![].spacing(CARD_GAP);
+    let top_spacer = start_row as f32 * row_stride;
+    if top_spacer > 0.0 {
+        grid_col = grid_col.push(vertical_space().height(Length::Fixed(top_spacer)));
+    }
+
+    for row_idx in start_row..end_row {
+        let row_start = row_idx * cols;
+        let row_end = ((row_idx + 1) * cols).min(total_items);
+        let chunk = &catalog.search.all_items[row_start..row_end];
+        let mut cards_row = row![].spacing(CARD_GAP).align_y(Alignment::Center);
+
+        for item in chunk {
+            let (is_playing, on_press_msg, maybe_track, left_image) = match item {
+                SearchItem::Artist(ar) => {
+                    let img: Element<'a, Message> =
+                        if let Some(handle) = catalog.artist_covers.get(&ar.id) {
+                            container(
+                                image(handle.clone())
+                                    .width(Length::Fixed(IMAGE_SIZE))
+                                    .height(Length::Fixed(IMAGE_SIZE))
+                                    .content_fit(iced::ContentFit::Cover),
+                            )
+                            .width(Length::Fixed(IMAGE_SIZE))
+                            .height(Length::Fixed(IMAGE_SIZE))
+                            .center_x(Length::Fixed(IMAGE_SIZE))
+                            .center_y(Length::Fixed(IMAGE_SIZE))
+                            .into()
+                        } else {
+                            container(icons::icon(
+                                icons::ICON_PROFILE,
+                                IMAGE_SIZE * 0.40,
+                                theme::COLOR_TEXT_MUTED,
+                            ))
+                            .width(Length::Fixed(IMAGE_SIZE))
+                            .height(Length::Fixed(IMAGE_SIZE))
+                            .center_x(Length::Fixed(IMAGE_SIZE))
+                            .center_y(Length::Fixed(IMAGE_SIZE))
+                            .style(theme::artist_avatar_placeholder(IMAGE_SIZE / 2.0))
+                            .into()
+                        };
+                    (false, Message::SelectArtist(ar.clone()), None, img)
+                }
+                SearchItem::Track(t) => {
+                    let playing = current_track_id == Some(t.id);
+                    let handle = t
+                        .album
+                        .as_ref()
+                        .and_then(|a| catalog.album_covers.get(&a.id));
+                    let img = square_card_thumbnail(handle, icons::ICON_ALBUM, IMAGE_SIZE);
+                    (playing, Message::PlayTrack(t.clone()), Some(t.clone()), img)
+                }
+                SearchItem::Album(a) => {
+                    let handle = catalog.album_covers.get(&a.id);
+                    let img = square_card_thumbnail(handle, icons::ICON_ALBUM, IMAGE_SIZE);
+                    (false, Message::SelectAlbum(a.clone()), None, img)
+                }
+                SearchItem::Playlist(p) => {
+                    let handle = catalog.playlist_covers.get(&p.uuid);
+                    let img = square_card_thumbnail(handle, icons::ICON_PLAYLIST, IMAGE_SIZE);
+                    (false, Message::SelectPlaylist(p.clone()), None, img)
+                }
+            };
+
+            let display_title = theme::truncate_text(item.title(), text_max_w, 13.0);
+            let mut info_col = column![container(
+                text(display_title)
+                    .size(13)
+                    .font(theme::FONT_MONO)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .color(if is_playing {
+                        theme::COLOR_ACCENT_TEAL
+                    } else {
+                        theme::COLOR_TEXT_PRIMARY
+                    }),
+            )
+            .height(Length::Fixed(18.0))
+            .center_y(Length::Fixed(18.0))
+            .clip(true)
+            .width(Length::Fill)]
+            .spacing(3)
+            .width(Length::Fill);
+
+            if let Some(line1) = item.card_subtitle_line1() {
+                let truncated = theme::truncate_text(&line1, text_max_w, 11.0);
+                info_col = info_col.push(
+                    container(
+                        text(truncated)
+                            .size(11)
+                            .font(theme::FONT_MONO)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                            .color(theme::COLOR_TEXT_SECONDARY),
+                    )
+                    .height(Length::Fixed(16.0))
+                    .center_y(Length::Fixed(16.0))
+                    .clip(true)
+                    .width(Length::Fill),
+                );
+            }
+
+            if let Some(line2) = item.card_subtitle_line2() {
+                let truncated = theme::truncate_text(&line2, text_max_w, 11.0);
+                info_col = info_col.push(
+                    container(
+                        text(truncated)
+                            .size(11)
+                            .font(theme::FONT_MONO)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                            .color(theme::COLOR_TEXT_MUTED),
+                    )
+                    .height(Length::Fixed(16.0))
+                    .center_y(Length::Fixed(16.0))
+                    .clip(true)
+                    .width(Length::Fill),
+                );
+            }
+
+            let card_body = row![
+                left_image,
+                container(info_col)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_y(Length::Fill),
+            ]
+            .spacing(12)
+            .height(Length::Fill)
+            .align_y(Alignment::Center);
+
+            let card_btn = button(card_body)
+                .width(Length::FillPortion(1))
+                .height(Length::Fixed(CARD_HEIGHT))
+                .padding(CARD_PADDING)
+                .on_press(on_press_msg)
+                .style(theme::album_card_button);
+
+            let card_element: Element<'a, Message> = if let Some(tr) = maybe_track {
+                track_context_menu_area(with_pointer(card_btn), tr)
+            } else {
+                with_pointer(card_btn)
+            };
+
+            cards_row = cards_row.push(card_element);
+        }
+
+        for _ in chunk.len()..cols {
+            cards_row = cards_row.push(horizontal_space().width(Length::FillPortion(1)));
+        }
+
+        grid_col = grid_col.push(cards_row);
+    }
+
+    let bottom_spacer = (total_rows.saturating_sub(end_row)) as f32 * row_stride;
+    if bottom_spacer > 0.0 {
+        grid_col = grid_col.push(vertical_space().height(Length::Fixed(bottom_spacer)));
+    }
+
+    wrap_search_scrollable(grid_col, false, "")
+}
+
+fn square_card_thumbnail<'a>(
+    handle: Option<&'a iced::widget::image::Handle>,
+    placeholder_icon: &'static str,
+    size: f32,
+) -> Element<'a, Message> {
+    if let Some(h) = handle {
+        container(
+            image(h.clone())
+                .width(Length::Fixed(size))
+                .height(Length::Fixed(size))
+                .content_fit(iced::ContentFit::Cover),
+        )
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .style(theme::cover_placeholder)
+        .into()
+    } else {
+        container(icons::icon(
+            placeholder_icon,
+            size * 0.38,
+            theme::COLOR_TEXT_MUTED,
+        ))
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .center_x(Length::Fixed(size))
+        .center_y(Length::Fixed(size))
+        .style(theme::cover_placeholder)
+        .into()
+    }
+}
+
+/// Virtualized 5-column brutalist track table for Search > Tracks (Title, Artist, Album, Duration, Favorite).
 fn view_search_tracks_table<'a>(
     tracks: &'a [api::Track],
     current_track_id: Option<u64>,
     catalog: &'a CatalogState,
 ) -> Element<'a, Message> {
+    const ROW_STRIDE: f32 = crate::views::favorites::TRACK_ROW_STRIDE;
+
     let header = container(
         row![
-            text("#")
-                .size(11)
-                .font(theme::FONT_MONO)
-                .color(theme::COLOR_TEXT_MUTED)
-                .width(Length::Fixed(36.0)),
             text("Title")
                 .size(11)
                 .font(theme::FONT_MONO)
@@ -462,35 +554,51 @@ fn view_search_tracks_table<'a>(
                 .color(theme::COLOR_TEXT_MUTED)
                 .align_x(Alignment::End)
                 .width(Length::Fixed(76.0)),
+            container(horizontal_space()).width(Length::Fixed(60.0)),
         ]
         .spacing(12)
         .align_y(Alignment::Center),
     )
     .padding(Padding {
-        top: 0.0,
-        right: 12.0,
+        top: 8.0,
+        right: 12.0 + theme::SCROLLBAR_GUTTER,
         bottom: 8.0,
         left: 12.0,
-    });
+    })
+    .width(Length::Fill)
+    .style(theme::table_header_container);
 
-    let mut tracks_col = column![header].spacing(2);
+    let fixed_w = 220.0 + 48.0 + 24.0 + theme::SCROLLBAR_GUTTER + 76.0 + 60.0 + 48.0;
+    let available_w = (catalog.window_width - fixed_w).max(300.0);
+    let title_w = available_w * 0.40;
+    let artist_w = available_w * 0.30;
+    let album_w = available_w * 0.30;
 
-    for (idx, track) in tracks.iter().enumerate() {
+    let total_tracks = tracks.len();
+    let (start_idx, end_idx) = visible_row_window(
+        catalog.search.scroll_y,
+        catalog.search.viewport_height,
+        ROW_STRIDE,
+        total_tracks,
+        3,
+        5,
+    );
+
+    let mut tracks_col = column![].spacing(2);
+    let top_spacer = start_idx as f32 * ROW_STRIDE;
+    if top_spacer > 0.0 {
+        tracks_col = tracks_col.push(vertical_space().height(Length::Fixed(top_spacer)));
+    }
+
+    for track in &tracks[start_idx..end_idx] {
         let is_current = current_track_id == Some(track.id);
         let track_obj = track.clone();
 
-        let track_num = text(format!("{:02}", idx + 1))
-            .size(11)
-            .font(theme::FONT_MONO)
-            .color(if is_current {
-                theme::COLOR_ACCENT_TEAL
-            } else {
-                theme::COLOR_TEXT_MUTED
-            })
-            .width(Length::Fixed(36.0));
+        let display_title = theme::truncate_text(&track.title, title_w, 12.0);
+        let display_album = theme::truncate_text(track.album_title(), album_w, 11.0);
 
         let title_cell = container(
-            text(track.title.as_str())
+            text(display_title)
                 .size(12)
                 .font(theme::FONT_MONO)
                 .color(if is_current {
@@ -504,27 +612,41 @@ fn view_search_tracks_table<'a>(
         .clip(true)
         .width(Length::FillPortion(4));
 
-        let artist_cell = container(
-            text(track.artist_name())
-                .size(11)
-                .font(theme::FONT_MONO)
-                .color(theme::COLOR_TEXT_MUTED)
-                .wrapping(iced::widget::text::Wrapping::None),
-        )
-        .center_y(Length::Fixed(20.0))
-        .clip(true)
-        .width(Length::FillPortion(3));
+        let artist_link_cell = crate::views::hover_preview::artists_hover_cell(
+            catalog,
+            track.all_artists(),
+            track.artist_name(),
+            artist_w,
+            theme::COLOR_TEXT_SECONDARY,
+            true,
+        );
+        let artist_cell = container(artist_link_cell)
+            .height(Length::Fill)
+            .center_y(Length::Fill)
+            .clip(true)
+            .width(Length::FillPortion(3));
 
-        let album_cell = container(
-            text(track.album_title())
-                .size(11)
-                .font(theme::FONT_MONO)
-                .color(theme::COLOR_TEXT_MUTED)
-                .wrapping(iced::widget::text::Wrapping::None),
-        )
-        .center_y(Length::Fixed(20.0))
-        .clip(true)
-        .width(Length::FillPortion(3));
+        let album_obj = track.album.clone().map(|mut album| {
+            if album.artist.is_none() {
+                album.artist = track.artist.clone();
+            }
+            if album.artists.is_empty() {
+                album.artists = track.artists.clone();
+            }
+            album
+        });
+        let album_link_cell = crate::views::hover_preview::album_hover_cell(
+            catalog,
+            album_obj,
+            display_album,
+            theme::COLOR_TEXT_MUTED,
+            true,
+        );
+        let album_cell = container(album_link_cell)
+            .height(Length::Fill)
+            .center_y(Length::Fill)
+            .clip(true)
+            .width(Length::FillPortion(3));
 
         let dur_cell = text(track.formatted_duration())
             .size(11)
@@ -537,15 +659,45 @@ fn view_search_tracks_table<'a>(
             .align_x(Alignment::End)
             .width(Length::Fixed(76.0));
 
-        let track_content = row![track_num, title_cell, artist_cell, album_cell, dur_cell]
-            .spacing(12)
-            .align_y(Alignment::Center);
+        let is_liked = catalog.is_track_favorite(track.id);
+        let heart_icon_str = if is_liked {
+            icons::ICON_HEART_FILLED
+        } else {
+            icons::ICON_HEART
+        };
+        let heart_icon_color = if is_liked {
+            theme::COLOR_ACCENT_TEAL
+        } else {
+            theme::COLOR_TEXT_MUTED
+        };
+        let heart_btn: Element<'a, Message> = with_pointer(
+            button(
+                container(icons::icon(heart_icon_str, 15.0, heart_icon_color))
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill),
+            )
+            .width(Length::Fixed(24.0))
+            .height(Length::Fixed(24.0))
+            .padding(0)
+            .on_press(Message::ToggleFavoriteTrack(track.id))
+            .style(theme::heart_button(is_liked)),
+        );
 
-        let is_menu_open = catalog
-            .track_context_menu
-            .as_ref()
-            .map(|m| m.track.id == track.id)
-            .unwrap_or(false);
+        let track_content = row![
+            title_cell,
+            artist_cell,
+            album_cell,
+            dur_cell,
+            container(heart_btn)
+                .center_y(Length::Fixed(20.0))
+                .center_x(Length::Fixed(60.0))
+                .width(Length::Fixed(60.0)),
+        ]
+        .spacing(12)
+        .height(Length::Fill)
+        .align_y(Alignment::Center);
+
+        let is_menu_open = catalog.is_track_context_menu_open(track.id);
 
         let row_btn = button(
             container(track_content)
@@ -554,7 +706,7 @@ fn view_search_tracks_table<'a>(
                 .center_y(Length::Fill),
         )
         .width(Length::Fill)
-        .height(Length::Fixed(38.0))
+        .height(Length::Fixed(ROW_STRIDE))
         .padding(Padding {
             top: 0.0,
             right: 12.0,
@@ -568,29 +720,72 @@ fn view_search_tracks_table<'a>(
         tracks_col = tracks_col.push(row_element);
     }
 
-    scrollable(container(tracks_col).width(Length::Fill).padding(Padding {
-        top: 4.0,
-        right: 0.0,
-        bottom: 24.0,
-        left: 0.0,
-    }))
-    .id(iced::widget::scrollable::Id::new(SEARCH_SCROLLABLE_ID))
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::slick_scrollable)
-    .into()
+    let bottom_spacer = (total_tracks.saturating_sub(end_idx)) as f32 * ROW_STRIDE;
+    if bottom_spacer > 0.0 {
+        tracks_col = tracks_col.push(vertical_space().height(Length::Fixed(bottom_spacer)));
+    }
+
+    if catalog.search.tracks_paging.is_loading_more {
+        tracks_col = tracks_col.push(
+            container(
+                text("Loading more tracks...")
+                    .size(11)
+                    .font(theme::FONT_MONO)
+                    .color(theme::COLOR_TEXT_MUTED),
+            )
+            .padding(Padding {
+                top: 10.0,
+                right: 0.0,
+                bottom: 10.0,
+                left: 0.0,
+            }),
+        );
+    }
+
+    let scroll_tracks = crate::views::smooth_scroll(
+        scrollable(tracks_col)
+            .id(iced::widget::scrollable::Id::new(SEARCH_SCROLLABLE_ID))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .direction(theme::slick_scrollable_direction())
+            .style(theme::slick_scrollable)
+            .on_scroll(Message::SearchScrolled),
+    );
+
+    column![header, scroll_tracks]
+        .spacing(2)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
-/// Album card grid for Search > Albums (matches Collection > Albums layout).
+/// Virtualized album card grid for Search > Albums (matches Collection > Albums layout).
 fn view_search_albums_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
     let (cols, card_width, cover_size) = catalog.calculate_album_grid_layout();
     let albums = &catalog.search.albums;
+    let total = albums.len();
+    let total_rows = total.div_ceil(cols);
+    let row_stride = cover_size + 100.0;
+    let (start_row, end_row) = visible_row_window(
+        catalog.search.scroll_y,
+        catalog.search.viewport_height,
+        row_stride,
+        total_rows,
+        1,
+        2,
+    );
 
     let mut grid_col = column![].spacing(16);
+    let top_spacer = start_row as f32 * row_stride;
+    if top_spacer > 0.0 {
+        grid_col = grid_col.push(vertical_space().height(Length::Fixed(top_spacer)));
+    }
 
-    for chunk in albums.chunks(cols) {
+    for row_idx in start_row..end_row {
+        let start = row_idx * cols;
+        let end = ((row_idx + 1) * cols).min(total);
         let mut album_row = row![].spacing(16).align_y(Alignment::Start);
-        for album in chunk {
+        for album in &albums[start..end] {
             let cover_handle = catalog.album_covers.get(&album.id);
             let is_liked = catalog.is_album_favorite(album.id);
             let card = cards::view_collection_album_card(
@@ -606,29 +801,45 @@ fn view_search_albums_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message
         grid_col = grid_col.push(album_row);
     }
 
-    scrollable(container(grid_col).width(Length::Fill).padding(Padding {
-        top: 4.0,
-        right: 0.0,
-        bottom: 24.0,
-        left: 0.0,
-    }))
-    .id(iced::widget::scrollable::Id::new(SEARCH_SCROLLABLE_ID))
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::slick_scrollable)
-    .into()
+    let bottom_spacer = (total_rows.saturating_sub(end_row)) as f32 * row_stride;
+    if bottom_spacer > 0.0 {
+        grid_col = grid_col.push(vertical_space().height(Length::Fixed(bottom_spacer)));
+    }
+
+    wrap_search_scrollable(
+        grid_col,
+        catalog.search.albums_paging.is_loading_more,
+        "Loading more albums...",
+    )
 }
 
-/// Circular avatar grid for Search > Artists (matches Collection > Artists layout).
+/// Virtualized circular avatar grid for Search > Artists (matches Collection > Artists layout).
 fn view_search_artists_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
     let (cols, card_width, avatar_size) = catalog.calculate_artist_grid_layout();
     let artists = &catalog.search.artists;
+    let total = artists.len();
+    let total_rows = total.div_ceil(cols);
+    let row_stride = avatar_size + 80.0;
+    let (start_row, end_row) = visible_row_window(
+        catalog.search.scroll_y,
+        catalog.search.viewport_height,
+        row_stride,
+        total_rows,
+        1,
+        2,
+    );
 
     let mut grid_col = column![].spacing(16);
+    let top_spacer = start_row as f32 * row_stride;
+    if top_spacer > 0.0 {
+        grid_col = grid_col.push(vertical_space().height(Length::Fixed(top_spacer)));
+    }
 
-    for chunk in artists.chunks(cols) {
+    for row_idx in start_row..end_row {
+        let start = row_idx * cols;
+        let end = ((row_idx + 1) * cols).min(total);
         let mut artist_row = row![].spacing(16).align_y(Alignment::Start);
-        for artist in chunk {
+        for artist in &artists[start..end] {
             let avatar_element: Element<'a, Message> =
                 if let Some(handle) = catalog.artist_covers.get(&artist.id) {
                     container(
@@ -694,29 +905,45 @@ fn view_search_artists_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Messag
         grid_col = grid_col.push(artist_row);
     }
 
-    scrollable(container(grid_col).width(Length::Fill).padding(Padding {
-        top: 4.0,
-        right: 0.0,
-        bottom: 24.0,
-        left: 0.0,
-    }))
-    .id(iced::widget::scrollable::Id::new(SEARCH_SCROLLABLE_ID))
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::slick_scrollable)
-    .into()
+    let bottom_spacer = (total_rows.saturating_sub(end_row)) as f32 * row_stride;
+    if bottom_spacer > 0.0 {
+        grid_col = grid_col.push(vertical_space().height(Length::Fixed(bottom_spacer)));
+    }
+
+    wrap_search_scrollable(
+        grid_col,
+        catalog.search.artists_paging.is_loading_more,
+        "Loading more artists...",
+    )
 }
 
-/// Playlist card grid for Search > Playlists (matches Collection > Playlists layout).
+/// Virtualized playlist card grid for Search > Playlists (matches Collection > Playlists layout).
 fn view_search_playlists_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
     let (cols, card_width, cover_size) = catalog.calculate_album_grid_layout();
     let playlists = &catalog.search.playlists;
+    let total = playlists.len();
+    let total_rows = total.div_ceil(cols);
+    let row_stride = cover_size + 100.0;
+    let (start_row, end_row) = visible_row_window(
+        catalog.search.scroll_y,
+        catalog.search.viewport_height,
+        row_stride,
+        total_rows,
+        1,
+        2,
+    );
 
     let mut grid_col = column![].spacing(16);
+    let top_spacer = start_row as f32 * row_stride;
+    if top_spacer > 0.0 {
+        grid_col = grid_col.push(vertical_space().height(Length::Fixed(top_spacer)));
+    }
 
-    for chunk in playlists.chunks(cols) {
+    for row_idx in start_row..end_row {
+        let start = row_idx * cols;
+        let end = ((row_idx + 1) * cols).min(total);
         let mut playlist_row = row![].spacing(16).align_y(Alignment::Start);
-        for playlist in chunk {
+        for playlist in &playlists[start..end] {
             let cover_handle = catalog.playlist_covers.get(&playlist.uuid);
             let is_hovered = catalog.hovered_playlist_id.as_deref() == Some(&playlist.uuid);
             let card = cards::view_playlist_card(
@@ -731,15 +958,14 @@ fn view_search_playlists_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Mess
         grid_col = grid_col.push(playlist_row);
     }
 
-    scrollable(container(grid_col).width(Length::Fill).padding(Padding {
-        top: 4.0,
-        right: 0.0,
-        bottom: 24.0,
-        left: 0.0,
-    }))
-    .id(iced::widget::scrollable::Id::new(SEARCH_SCROLLABLE_ID))
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::slick_scrollable)
-    .into()
+    let bottom_spacer = (total_rows.saturating_sub(end_row)) as f32 * row_stride;
+    if bottom_spacer > 0.0 {
+        grid_col = grid_col.push(vertical_space().height(Length::Fixed(bottom_spacer)));
+    }
+
+    wrap_search_scrollable(
+        grid_col,
+        catalog.search.playlists_paging.is_loading_more,
+        "Loading more playlists...",
+    )
 }

@@ -14,6 +14,8 @@ use crate::state::{CatalogState, SortDirection, TrackSortColumn};
 use crate::theme;
 
 pub const TRACK_ROW_STRIDE: f32 = 38.0;
+pub const TRACK_ROW_SPACING: f32 = 2.0;
+pub const TRACK_ROW_PITCH: f32 = TRACK_ROW_STRIDE + TRACK_ROW_SPACING;
 pub const TRACKS_SCROLLABLE_ID: &str = "tracks_scrollable";
 
 fn sort_header_cell<'a>(
@@ -178,7 +180,7 @@ pub fn view_tracks_table<'a>(
     .style(theme::table_header_container);
 
     // Track rows with true viewport virtualization
-    let mut tracks_col = column![].spacing(2);
+    let mut tracks_col = column![].spacing(TRACK_ROW_SPACING);
 
     if catalog.is_loading_favorites && catalog.favorite_tracks.is_empty() {
         tracks_col = tracks_col.push(
@@ -206,14 +208,20 @@ pub fn view_tracks_table<'a>(
             800.0
         };
 
-        let first_visible = (catalog.tracks_scroll_y / TRACK_ROW_STRIDE).floor() as usize;
-        let visible_count = ((viewport_h / TRACK_ROW_STRIDE).ceil() as usize).max(1);
+        let first_visible = (catalog.tracks_scroll_y / TRACK_ROW_PITCH).floor() as usize;
+        let visible_count = ((viewport_h / TRACK_ROW_PITCH).ceil() as usize).max(1);
 
         // Virtualized slice with 3 buffer rows above and 5 buffer rows below
         let start_idx = first_visible.saturating_sub(3).min(total_tracks);
         let end_idx = (first_visible + visible_count + 5).min(total_tracks);
 
-        let top_spacer = start_idx as f32 * TRACK_ROW_STRIDE;
+        let (top_spacer, bottom_spacer) = crate::views::virtual_spacers(
+            start_idx,
+            end_idx,
+            total_tracks,
+            TRACK_ROW_STRIDE,
+            TRACK_ROW_SPACING,
+        );
         if top_spacer > 0.0 {
             tracks_col = tracks_col.push(vertical_space().height(Length::Fixed(top_spacer)));
         }
@@ -380,7 +388,6 @@ pub fn view_tracks_table<'a>(
             tracks_col = tracks_col.push(row_element);
         }
 
-        let bottom_spacer = (total_tracks.saturating_sub(end_idx)) as f32 * TRACK_ROW_STRIDE;
         if bottom_spacer > 0.0 {
             tracks_col = tracks_col.push(vertical_space().height(Length::Fixed(bottom_spacer)));
         }

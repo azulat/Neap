@@ -1196,6 +1196,98 @@ pub fn preview_tooltip_container(radius: f32) -> impl Fn(&iced::Theme) -> contai
     }
 }
 
+/// Technical brutalist section card container used in Settings.
+pub fn settings_card_container(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(COLOR_SURFACE_CARD)),
+        border: Border {
+            color: COLOR_BORDER_SUBTLE,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        text_color: Some(COLOR_TEXT_PRIMARY),
+        ..Default::default()
+    }
+}
+
+/// Selectable Technical Brutalist option card for Settings choices (e.g. audio quality tiers).
+pub fn settings_option_card(
+    is_selected: bool,
+    accent: Color,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let (bg, border_color) = if is_selected {
+            let bg = match status {
+                button::Status::Hovered => COLOR_SURFACE_ACTIVE,
+                button::Status::Pressed => COLOR_SURFACE_PRESSED,
+                _ => Color {
+                    r: accent.r * 0.10,
+                    g: accent.g * 0.10,
+                    b: accent.b * 0.10,
+                    a: 1.0,
+                },
+            };
+            (bg, accent)
+        } else {
+            let bg = match status {
+                button::Status::Hovered => COLOR_SURFACE_HOVER,
+                button::Status::Pressed => COLOR_SURFACE_PRESSED,
+                _ => COLOR_SURFACE_CARD,
+            };
+            let border = match status {
+                button::Status::Hovered => COLOR_BORDER_MEDIUM,
+                _ => COLOR_BORDER_SUBTLE,
+            };
+            (bg, border)
+        };
+
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: COLOR_TEXT_PRIMARY,
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+/// Rectangular Technical Brutalist On/Off toggle button for Settings switches.
+pub fn settings_toggle_button(
+    is_enabled: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let (bg, text_color, border_color) = if is_enabled {
+            let bg = match status {
+                button::Status::Hovered => Color::from_rgb(0.0, 0.22, 0.19),
+                button::Status::Pressed => COLOR_BADGE_BG,
+                _ => COLOR_BADGE_BG,
+            };
+            (bg, COLOR_ACCENT_TEAL, COLOR_ACCENT_TEAL)
+        } else {
+            let bg = match status {
+                button::Status::Hovered => COLOR_SURFACE_HOVER,
+                button::Status::Pressed => COLOR_SURFACE_PRESSED,
+                _ => COLOR_SURFACE_PANEL,
+            };
+            (bg, COLOR_TEXT_SECONDARY, COLOR_BORDER_MEDIUM)
+        };
+
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color,
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

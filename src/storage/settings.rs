@@ -31,6 +31,10 @@ fn default_window_height() -> f32 {
     800.0
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persisted user preferences and UI layout configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UserSettings {
@@ -75,6 +79,12 @@ pub struct UserSettings {
 
     #[serde(default)]
     pub last_position_ms: u64,
+
+    #[serde(default = "default_true")]
+    pub restore_playback_on_launch: bool,
+
+    #[serde(default = "default_true")]
+    pub smooth_scrolling: bool,
 }
 
 impl Default for UserSettings {
@@ -94,6 +104,8 @@ impl Default for UserSettings {
             window_y: None,
             last_track: None,
             last_position_ms: 0,
+            restore_playback_on_launch: true,
+            smooth_scrolling: true,
         }
     }
 }
@@ -174,6 +186,8 @@ mod tests {
         assert_eq!(s.window_y, None);
         assert_eq!(s.last_track, None);
         assert_eq!(s.last_position_ms, 0);
+        assert!(s.restore_playback_on_launch);
+        assert!(s.smooth_scrolling);
     }
 
     #[test]
@@ -198,6 +212,8 @@ mod tests {
             window_y: Some(200),
             last_track: Some(track),
             last_position_ms: 73_500,
+            restore_playback_on_launch: false,
+            smooth_scrolling: false,
             ..Default::default()
         };
 
@@ -219,5 +235,7 @@ mod tests {
         assert_eq!(s.albums_sort.0, AlbumSortColumn::DateAdded);
         assert_eq!(s.last_track, None);
         assert_eq!(s.last_position_ms, 0);
+        assert!(s.restore_playback_on_launch);
+        assert!(s.smooth_scrolling);
     }
 }

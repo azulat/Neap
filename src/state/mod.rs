@@ -9,7 +9,8 @@ pub use auth::AuthState;
 pub use catalog::{
     AlbumSortColumn, CatalogState, CollectionTab, DiscographyFilter, DisplayAlbum, DisplayArtist,
     DisplayTrack, NavTab, NavigationHistory, PlaylistSortColumn, SearchItem, SearchState,
-    SearchTab, SortDirection, TrackSortColumn, ViewRoute, MAX_CACHED_COVERS, PAGE_SIZE,
+    SearchTab, SettingsTab, SortDirection, TrackSortColumn, ViewRoute, MAX_CACHED_COVERS,
+    PAGE_SIZE,
 };
 pub use playback::PlaybackState;
 pub use queue::{PlaybackQueue, RepeatMode};

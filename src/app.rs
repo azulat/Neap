@@ -15,7 +15,7 @@ use crate::platform;
 use crate::state::catalog::DuplicateTrackPrompt;
 use crate::state::{
     AlbumSortColumn, AuthState, CatalogState, CollectionTab, NavTab, PlaybackState, SearchTab,
-    SortDirection, ViewRoute,
+    SettingsTab, SortDirection, ViewRoute,
 };
 use crate::theme;
 use crate::views;
@@ -41,6 +41,7 @@ impl Neap {
             AudioPlayer::spawn().expect("Failed to initialize audio subsystem");
 
         let settings = crate::storage::UserSettings::load_or_default();
+        views::smooth_scroll::set_smooth_scrolling_enabled(settings.smooth_scrolling);
 
         let mut playback = PlaybackState::new();
         playback.set_volume(settings.volume);
@@ -49,16 +50,20 @@ impl Neap {
         playback.queue.set_repeat_mode(settings.repeat_mode);
         playback.queue.set_shuffled(settings.is_shuffled);
 
-        let restored_cover_task = if let Some(ref track) = settings.last_track {
-            playback.queue.set_tracks(vec![track.clone()], Some(0));
-            let clamped_pos = Duration::from_millis(settings.last_position_ms)
-                .min(Duration::from_secs(track.duration));
-            playback.current_position = clamped_pos;
-            playback.status = PlaybackStatus::Stopped;
-            track
-                .cover_url(160)
-                .map(|url| fetch_playback_cover_task(client.http().clone(), track.id, url))
-                .unwrap_or_else(Task::none)
+        let restored_cover_task = if settings.restore_playback_on_launch {
+            if let Some(ref track) = settings.last_track {
+                playback.queue.set_tracks(vec![track.clone()], Some(0));
+                let clamped_pos = Duration::from_millis(settings.last_position_ms)
+                    .min(Duration::from_secs(track.duration));
+                playback.current_position = clamped_pos;
+                playback.status = PlaybackStatus::Stopped;
+                track
+                    .cover_url(160)
+                    .map(|url| fetch_playback_cover_task(client.http().clone(), track.id, url))
+                    .unwrap_or_else(Task::none)
+            } else {
+                Task::none()
+            }
         } else {
             Task::none()
         };
@@ -199,9 +204,19 @@ impl Neap {
             Message::SessionLoaded(result) => {
                 match result {
                     Ok(Some(session)) => {
-                        let user_id = session.user.as_ref().map(|u| u.user_id).unwrap_or(0);
-                        let email = session.user.and_then(|u| u.email);
-                        self.auth = AuthState::Authenticated { user_id, email };
+                        let (user_id, email, username, full_name, country_code) =
+                            if let Some(u) = session.user {
+                                (u.user_id, u.email, u.username, u.full_name, u.country_code)
+                            } else {
+                                (0, None, None, None, None)
+                            };
+                        self.auth = AuthState::Authenticated {
+                            user_id,
+                            email,
+                            username,
+                            full_name,
+                            country_code,
+                        };
                         return Task::batch(vec![
                             Task::done(Message::LoadFavorites),
                             Task::done(Message::LoadAlbums),
@@ -274,10 +289,20 @@ impl Neap {
             Message::PollResult(result) => {
                 match result {
                     Ok(DeviceAuthPollStatus::Success(token_response)) => {
-                        let user_id = token_response.user.as_ref().map(|u| u.user_id).unwrap_or(0);
-                        let email = token_response.user.and_then(|u| u.email);
+                        let (user_id, email, username, full_name, country_code) =
+                            if let Some(u) = token_response.user {
+                                (u.user_id, u.email, u.username, u.full_name, u.country_code)
+                            } else {
+                                (0, None, None, None, None)
+                            };
                         let client = self.client.clone();
-                        self.auth = AuthState::Authenticated { user_id, email };
+                        self.auth = AuthState::Authenticated {
+                            user_id,
+                            email,
+                            username,
+                            full_name,
+                            country_code,
+                        };
 
                         return Task::perform(
                             async move {
@@ -366,6 +391,7 @@ impl Neap {
                         ViewRoute::Collection(self.catalog.collection_tab)
                     }
                     NavTab::Search => ViewRoute::Search,
+                    NavTab::Settings => ViewRoute::Settings(self.catalog.settings_tab),
                 };
                 self.catalog.history.navigate_to(route);
                 self.catalog.set_tab(tab);
@@ -429,7 +455,13 @@ impl Neap {
                 self.catalog.close_artist_detail();
                 self.catalog.close_playlist_detail();
                 self.catalog.close_folder_detail();
-                self.catalog.history.navigate_to(ViewRoute::Collection(tab));
+                if matches!(self.catalog.history.current(), ViewRoute::Collection(_)) {
+                    self.catalog
+                        .history
+                        .replace_current(ViewRoute::Collection(tab));
+                } else {
+                    self.catalog.history.navigate_to(ViewRoute::Collection(tab));
+                }
 
                 if tab == CollectionTab::Albums {
                     if self.catalog.albums_sort
@@ -463,6 +495,30 @@ impl Neap {
                 }
                 Task::none()
             }
+            Message::SelectSettingsTab(tab) => {
+                self.catalog.close_track_context_menu();
+                self.catalog.close_album_sort_menu();
+                self.catalog.close_playlist_sort_menu();
+                self.catalog.close_new_menu();
+                self.catalog.close_create_modal();
+                self.catalog.set_tab(NavTab::Settings);
+                self.catalog.settings_tab = tab;
+                self.catalog.close_album_detail();
+                self.catalog.close_artist_detail();
+                self.catalog.close_playlist_detail();
+                self.catalog.close_folder_detail();
+                if matches!(self.catalog.history.current(), ViewRoute::Settings(_)) {
+                    self.catalog
+                        .history
+                        .replace_current(ViewRoute::Settings(tab));
+                } else {
+                    self.catalog.history.navigate_to(ViewRoute::Settings(tab));
+                }
+                Task::none()
+            }
+            Message::OpenAccountSettings => {
+                Task::done(Message::SelectSettingsTab(SettingsTab::Account))
+            }
             Message::NavigateBack => {
                 if let Some(target) = self.catalog.history.go_back().cloned() {
                     return self.apply_route(target);
@@ -474,6 +530,48 @@ impl Neap {
                     return self.apply_route(target);
                 }
                 Task::none()
+            }
+
+            // --- Settings ---
+            Message::SetQualityTier(tier) => self.apply_quality_tier(tier),
+            Message::ToggleRestorePlaybackOnLaunch => {
+                self.settings.restore_playback_on_launch =
+                    !self.settings.restore_playback_on_launch;
+                self.persist_settings(true);
+                Task::none()
+            }
+            Message::ToggleSmoothScrolling => {
+                self.settings.smooth_scrolling = !self.settings.smooth_scrolling;
+                views::smooth_scroll::set_smooth_scrolling_enabled(self.settings.smooth_scrolling);
+                self.persist_settings(true);
+                Task::none()
+            }
+            Message::ClearImageCache => {
+                self.catalog.album_covers.clear();
+                self.catalog.artist_covers.clear();
+                self.catalog.playlist_covers.clear();
+                self.catalog.hover_album_covers.clear();
+                self.catalog.hover_album_order.clear();
+                self.catalog.hover_artist_covers.clear();
+                self.catalog.hover_artist_order.clear();
+                self.catalog.failed_album_covers.clear();
+                self.catalog.failed_artist_covers.clear();
+                self.catalog.failed_playlist_covers.clear();
+                self.catalog.failed_hover_albums.clear();
+                self.catalog.failed_hover_artists.clear();
+                self.show_playlist_feedback("Cleared cached cover art", false)
+            }
+            Message::ResetWindowGeometry => {
+                let defaults = crate::storage::UserSettings::default();
+                self.settings.window_width = defaults.window_width;
+                self.settings.window_height = defaults.window_height;
+                self.settings.window_x = None;
+                self.settings.window_y = None;
+                self.persist_settings(true);
+                self.show_playlist_feedback(
+                    "Window layout reset to 1280x800 centered for next launch",
+                    false,
+                )
             }
 
             // --- Search Index ---
@@ -1116,6 +1214,8 @@ impl Neap {
             Message::SelectAlbum(album) => {
                 self.catalog.close_album_sort_menu();
                 self.catalog.close_artist_detail();
+                self.catalog.close_playlist_detail();
+                self.catalog.close_folder_detail();
                 self.catalog.set_tab(NavTab::Collection);
                 self.catalog.collection_tab = CollectionTab::Albums;
                 self.catalog
@@ -1503,6 +1603,8 @@ impl Neap {
             }
             Message::SelectArtist(artist) => {
                 self.catalog.close_album_detail();
+                self.catalog.close_playlist_detail();
+                self.catalog.close_folder_detail();
                 self.catalog.set_tab(NavTab::Collection);
                 self.catalog.collection_tab = CollectionTab::Artists;
                 self.catalog
@@ -1613,7 +1715,9 @@ impl Neap {
                 Task::none()
             }
             Message::SelectPlaylist(playlist) => {
-                self.apply_route(ViewRoute::PlaylistDetail(Box::new(playlist)))
+                let route = ViewRoute::PlaylistDetail(Box::new(playlist));
+                self.catalog.history.navigate_to(route.clone());
+                self.apply_route(route)
             }
             Message::ClosePlaylistDetail => {
                 if self.catalog.history.can_go_back() {
@@ -1624,7 +1728,9 @@ impl Neap {
                 }
             }
             Message::SelectFolder(folder) => {
-                self.apply_route(ViewRoute::FolderDetail(Box::new(folder)))
+                let route = ViewRoute::FolderDetail(Box::new(folder));
+                self.catalog.history.navigate_to(route.clone());
+                self.apply_route(route)
             }
             Message::CloseFolderDetail => {
                 if self.catalog.history.can_go_back() {
@@ -2211,45 +2317,7 @@ impl Neap {
             }
             Message::ToggleQuality => {
                 let next_tier = self.playback.cycle_quality_tier();
-                self.persist_settings(true);
-
-                if self.playback.status != PlaybackStatus::Stopped {
-                    if let Some(track) = self.playback.current_track() {
-                        let track_id = track.id;
-                        let client = self.client.clone();
-                        let player = self.player.clone();
-                        let current_pos = self.playback.current_position;
-                        let api_quality = next_tier.to_api_quality();
-                        let buffer_quality = match next_tier {
-                            api::TidalQualityTier::Low => audio::AudioBufferQuality::Low,
-                            api::TidalQualityTier::High => audio::AudioBufferQuality::Lossless,
-                            api::TidalQualityTier::Max => audio::AudioBufferQuality::HiRes,
-                        };
-                        let duration_secs = Some(track.duration);
-                        self.playback.status = PlaybackStatus::Buffering;
-
-                        return Task::perform(
-                            async move {
-                                let url = client
-                                    .get_stream_url(track_id, api_quality)
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                                player
-                                    .play_stream(
-                                        url,
-                                        Some(current_pos),
-                                        buffer_quality,
-                                        duration_secs,
-                                    )
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                                Ok(())
-                            },
-                            Message::StreamSwapped,
-                        );
-                    }
-                }
-                Task::none()
+                self.apply_quality_tier(next_tier)
             }
             Message::StreamSwapped(result) => {
                 if let Err(err) = result {
@@ -2692,6 +2760,44 @@ impl Neap {
         }
     }
 
+    fn apply_quality_tier(&mut self, tier: api::TidalQualityTier) -> Task<Message> {
+        self.playback.quality_tier = tier;
+        self.persist_settings(true);
+
+        if self.playback.status != PlaybackStatus::Stopped {
+            if let Some(track) = self.playback.current_track() {
+                let track_id = track.id;
+                let client = self.client.clone();
+                let player = self.player.clone();
+                let current_pos = self.playback.current_position;
+                let api_quality = tier.to_api_quality();
+                let buffer_quality = match tier {
+                    api::TidalQualityTier::Low => audio::AudioBufferQuality::Low,
+                    api::TidalQualityTier::High => audio::AudioBufferQuality::Lossless,
+                    api::TidalQualityTier::Max => audio::AudioBufferQuality::HiRes,
+                };
+                let duration_secs = Some(track.duration);
+                self.playback.status = PlaybackStatus::Buffering;
+
+                return Task::perform(
+                    async move {
+                        let url = client
+                            .get_stream_url(track_id, api_quality)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        player
+                            .play_stream(url, Some(current_pos), buffer_quality, duration_secs)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(())
+                    },
+                    Message::StreamSwapped,
+                );
+            }
+        }
+        Task::none()
+    }
+
     fn show_playlist_feedback(&mut self, msg: impl Into<String>, is_error: bool) -> Task<Message> {
         let gen_id = self.catalog.set_playlist_action_feedback(msg, is_error);
         Task::perform(
@@ -2901,6 +3007,15 @@ impl Neap {
                 self.catalog.close_playlist_detail();
                 self.catalog.close_folder_detail();
                 self.sync_and_fetch_search_covers()
+            }
+            ViewRoute::Settings(tab) => {
+                self.catalog.set_tab(NavTab::Settings);
+                self.catalog.settings_tab = tab;
+                self.catalog.close_album_detail();
+                self.catalog.close_artist_detail();
+                self.catalog.close_playlist_detail();
+                self.catalog.close_folder_detail();
+                Task::none()
             }
         }
     }
@@ -3333,6 +3448,12 @@ impl Neap {
                                 views::view_collection(&self.catalog, current_track_id)
                             }
                             NavTab::Search => views::view_search(&self.catalog, current_track_id),
+                            NavTab::Settings => views::view_settings(
+                                self.catalog.settings_tab,
+                                &self.settings,
+                                self.playback.quality_tier,
+                                &self.auth,
+                            ),
                         }
                     };
 

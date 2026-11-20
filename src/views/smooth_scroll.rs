@@ -11,7 +11,21 @@ use iced::advanced::renderer;
 use iced::advanced::widget::{tree, Tree, Widget};
 use iced::advanced::{Clipboard, Shell};
 use iced::{window, Element, Event, Length, Rectangle, Size, Vector};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+static SMOOTH_SCROLLING_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Enable or disable smooth mouse-wheel interpolation globally.
+pub fn set_smooth_scrolling_enabled(enabled: bool) {
+    SMOOTH_SCROLLING_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether smooth mouse-wheel interpolation is currently enabled.
+#[inline]
+pub fn is_smooth_scrolling_enabled() -> bool {
+    SMOOTH_SCROLLING_ENABLED.load(Ordering::Relaxed)
+}
 
 /// Target pixels scrolled per discrete mouse-wheel line tick (matches Iced's default).
 pub const LINE_STEP_PX: f32 = 60.0;
@@ -24,12 +38,14 @@ pub const MAX_PENDING_PX: f32 = 2400.0;
 
 const MIN_DT_SECS: f32 = 0.001;
 const MAX_DT_SECS: f32 = 0.05;
+const CONTINUOUS_GESTURE_WINDOW: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Copy)]
 struct SmoothScrollState {
     pending_x: f32,
     pending_y: f32,
     last_frame: Option<Instant>,
+    last_continuous_scroll: Option<Instant>,
     last_cursor: mouse::Cursor,
 }
 
@@ -39,6 +55,7 @@ impl Default for SmoothScrollState {
             pending_x: 0.0,
             pending_y: 0.0,
             last_frame: None,
+            last_continuous_scroll: None,
             last_cursor: mouse::Cursor::Unavailable,
         }
     }
@@ -56,6 +73,13 @@ impl SmoothScrollState {
         self.pending_y = 0.0;
         self.last_frame = None;
     }
+}
+
+/// Returns `true` when a `ScrollDelta::Lines` delta contains fractional values
+/// (characteristic of Windows Precision Touchpads and high-resolution smooth wheels).
+#[inline]
+pub fn is_fractional_line_delta(x: f32, y: f32) -> bool {
+    x.fract().abs() > 1e-3 || y.fract().abs() > 1e-3
 }
 
 /// Computes the smoothed displacement step for a single axis and updates remaining momentum.
@@ -186,21 +210,38 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for SmoothScr
             Event::Mouse(mouse::Event::WheelScrolled {
                 delta: mouse::ScrollDelta::Lines { x, y },
             }) if cursor.is_over(layout.bounds()) => {
-                accumulate_axis(&mut state.pending_x, *x);
-                accumulate_axis(&mut state.pending_y, *y);
-                state.last_cursor = cursor;
-                if state.has_momentum() {
-                    if state.last_frame.is_none() {
-                        state.last_frame = Some(Instant::now());
+                let now = Instant::now();
+                let is_fractional = is_fractional_line_delta(*x, *y);
+                let in_continuous_gesture = state
+                    .last_continuous_scroll
+                    .is_some_and(|t| now.saturating_duration_since(t) < CONTINUOUS_GESTURE_WINDOW);
+
+                if !is_smooth_scrolling_enabled() || is_fractional || in_continuous_gesture {
+                    // Precision touchpads, high-resolution wheels, or disabled smooth scrolling
+                    // pass deltas through 1:1 without queueing decay momentum.
+                    if is_fractional {
+                        state.last_continuous_scroll = Some(now);
                     }
-                    shell.request_redraw(window::RedrawRequest::NextFrame);
+                    state.clear();
+                } else {
+                    state.last_continuous_scroll = None;
+                    accumulate_axis(&mut state.pending_x, *x);
+                    accumulate_axis(&mut state.pending_y, *y);
+                    state.last_cursor = cursor;
+                    if state.has_momentum() {
+                        if state.last_frame.is_none() {
+                            state.last_frame = Some(now);
+                        }
+                        shell.request_redraw(window::RedrawRequest::NextFrame);
+                    }
+                    return Status::Captured;
                 }
-                return Status::Captured;
             }
             Event::Mouse(mouse::Event::WheelScrolled {
                 delta: mouse::ScrollDelta::Pixels { .. },
             }) => {
                 // Precision touchpad gestures pass through 1:1 without queueing extra glide.
+                state.last_continuous_scroll = Some(Instant::now());
                 state.clear();
             }
             Event::Window(window::Event::RedrawRequested(now)) if state.has_momentum() => {
@@ -386,5 +427,13 @@ mod tests {
 
         accumulate_axis(&mut pending, 100.0);
         assert_eq!(pending, MAX_PENDING_PX);
+    }
+
+    #[test]
+    fn test_fractional_line_delta_detection() {
+        assert!(!is_fractional_line_delta(0.0, -1.0));
+        assert!(!is_fractional_line_delta(0.0, 3.0));
+        assert!(is_fractional_line_delta(0.0, -0.25));
+        assert!(is_fractional_line_delta(0.125, 0.0));
     }
 }

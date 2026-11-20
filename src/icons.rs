@@ -61,6 +61,8 @@ pub const ICON_PLAYLIST_ADD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" v
 
 pub const ICON_MORE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>"#;
 
+pub const ICON_SETTINGS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>"#;
+
 /// Retrieve or create a shared, immutable SVG handle (Flyweight pattern).
 pub fn cached_handle(svg_str: &'static str) -> Handle {
     match svg_str {
@@ -226,6 +228,12 @@ pub fn cached_handle(svg_str: &'static str) -> Handle {
                 .get_or_init(|| Handle::from_memory(ICON_MORE.as_bytes()))
                 .clone()
         }
+        ICON_SETTINGS => {
+            static HANDLE: OnceLock<Handle> = OnceLock::new();
+            HANDLE
+                .get_or_init(|| Handle::from_memory(ICON_SETTINGS.as_bytes()))
+                .clone()
+        }
         _ => Handle::from_memory(svg_str.as_bytes()),
     }
 }
@@ -272,6 +280,7 @@ mod tests {
             ICON_FOLDER_ADD,
             ICON_PLAYLIST_ADD,
             ICON_MORE,
+            ICON_SETTINGS,
         ];
 
         for icon_str in all_icons {

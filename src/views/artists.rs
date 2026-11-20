@@ -106,10 +106,11 @@ pub fn view_artist_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
         };
         let visible_rows = ((viewport_h / row_stride).ceil() as usize).max(1);
 
-        let start_row = first_visible_row.saturating_sub(1);
+        let start_row = first_visible_row.saturating_sub(1).min(total_rows);
         let end_row = (first_visible_row + visible_rows + 2).min(total_rows);
 
-        let top_spacer = start_row as f32 * row_stride;
+        let (top_spacer, bottom_spacer) =
+            crate::views::virtual_spacers(start_row, end_row, total_rows, card_height, 16.0);
         if top_spacer > 0.0 {
             content_col = content_col.push(vertical_space().height(Length::Fixed(top_spacer)));
         }
@@ -188,7 +189,6 @@ pub fn view_artist_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
             content_col = content_col.push(artist_row);
         }
 
-        let bottom_spacer = (total_rows.saturating_sub(end_row)) as f32 * row_stride;
         if bottom_spacer > 0.0 {
             content_col = content_col.push(vertical_space().height(Length::Fixed(bottom_spacer)));
         }

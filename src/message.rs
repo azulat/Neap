@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::state::{
     AlbumSortColumn, CollectionTab, DiscographyFilter, NavTab, PlaylistSortColumn, SearchTab,
-    TrackSortColumn,
+    SettingsTab, TrackSortColumn,
 };
 
 pub type SearchIndexPayload = (Vec<CompactTrack>, Vec<CompactAlbum>, Vec<CompactArtist>);
@@ -54,8 +54,17 @@ pub enum Message {
     // Navigation
     SelectTab(NavTab),
     SelectCollectionTab(CollectionTab),
+    SelectSettingsTab(SettingsTab),
+    OpenAccountSettings,
     NavigateBack,
     NavigateForward,
+
+    // Settings
+    SetQualityTier(api::TidalQualityTier),
+    ToggleRestorePlaybackOnLaunch,
+    ToggleSmoothScrolling,
+    ClearImageCache,
+    ResetWindowGeometry,
 
     // Catalog & Tracks
     LoadFavorites,

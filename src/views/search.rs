@@ -334,7 +334,8 @@ fn view_search_all_results<'a>(
     );
 
     let mut grid_col = column![].spacing(CARD_GAP);
-    let top_spacer = start_row as f32 * row_stride;
+    let (top_spacer, bottom_spacer) =
+        crate::views::virtual_spacers(start_row, end_row, total_rows, CARD_HEIGHT, CARD_GAP);
     if top_spacer > 0.0 {
         grid_col = grid_col.push(vertical_space().height(Length::Fixed(top_spacer)));
     }
@@ -484,7 +485,6 @@ fn view_search_all_results<'a>(
         grid_col = grid_col.push(cards_row);
     }
 
-    let bottom_spacer = (total_rows.saturating_sub(end_row)) as f32 * row_stride;
     if bottom_spacer > 0.0 {
         grid_col = grid_col.push(vertical_space().height(Length::Fixed(bottom_spacer)));
     }
@@ -529,7 +529,9 @@ fn view_search_tracks_table<'a>(
     current_track_id: Option<u64>,
     catalog: &'a CatalogState,
 ) -> Element<'a, Message> {
-    const ROW_STRIDE: f32 = crate::views::favorites::TRACK_ROW_STRIDE;
+    const ROW_HEIGHT: f32 = crate::views::favorites::TRACK_ROW_STRIDE;
+    const ROW_SPACING: f32 = crate::views::favorites::TRACK_ROW_SPACING;
+    const ROW_PITCH: f32 = crate::views::favorites::TRACK_ROW_PITCH;
 
     let header = container(
         row![
@@ -578,14 +580,15 @@ fn view_search_tracks_table<'a>(
     let (start_idx, end_idx) = visible_row_window(
         catalog.search.scroll_y,
         catalog.search.viewport_height,
-        ROW_STRIDE,
+        ROW_PITCH,
         total_tracks,
         3,
         5,
     );
 
-    let mut tracks_col = column![].spacing(2);
-    let top_spacer = start_idx as f32 * ROW_STRIDE;
+    let (top_spacer, bottom_spacer) =
+        crate::views::virtual_spacers(start_idx, end_idx, total_tracks, ROW_HEIGHT, ROW_SPACING);
+    let mut tracks_col = column![].spacing(ROW_SPACING);
     if top_spacer > 0.0 {
         tracks_col = tracks_col.push(vertical_space().height(Length::Fixed(top_spacer)));
     }
@@ -706,7 +709,7 @@ fn view_search_tracks_table<'a>(
                 .center_y(Length::Fill),
         )
         .width(Length::Fill)
-        .height(Length::Fixed(ROW_STRIDE))
+        .height(Length::Fixed(ROW_HEIGHT))
         .padding(Padding {
             top: 0.0,
             right: 12.0,
@@ -720,7 +723,6 @@ fn view_search_tracks_table<'a>(
         tracks_col = tracks_col.push(row_element);
     }
 
-    let bottom_spacer = (total_tracks.saturating_sub(end_idx)) as f32 * ROW_STRIDE;
     if bottom_spacer > 0.0 {
         tracks_col = tracks_col.push(vertical_space().height(Length::Fixed(bottom_spacer)));
     }
@@ -765,7 +767,8 @@ fn view_search_albums_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message
     let albums = &catalog.search.albums;
     let total = albums.len();
     let total_rows = total.div_ceil(cols);
-    let row_stride = cover_size + 100.0;
+    let card_height = cover_size + cards::COLLECTION_ALBUM_CARD_EXTRA_HEIGHT;
+    let row_stride = card_height + 16.0;
     let (start_row, end_row) = visible_row_window(
         catalog.search.scroll_y,
         catalog.search.viewport_height,
@@ -775,8 +778,9 @@ fn view_search_albums_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message
         2,
     );
 
+    let (top_spacer, bottom_spacer) =
+        crate::views::virtual_spacers(start_row, end_row, total_rows, card_height, 16.0);
     let mut grid_col = column![].spacing(16);
-    let top_spacer = start_row as f32 * row_stride;
     if top_spacer > 0.0 {
         grid_col = grid_col.push(vertical_space().height(Length::Fixed(top_spacer)));
     }
@@ -801,7 +805,6 @@ fn view_search_albums_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message
         grid_col = grid_col.push(album_row);
     }
 
-    let bottom_spacer = (total_rows.saturating_sub(end_row)) as f32 * row_stride;
     if bottom_spacer > 0.0 {
         grid_col = grid_col.push(vertical_space().height(Length::Fixed(bottom_spacer)));
     }
@@ -819,7 +822,8 @@ fn view_search_artists_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Messag
     let artists = &catalog.search.artists;
     let total = artists.len();
     let total_rows = total.div_ceil(cols);
-    let row_stride = avatar_size + 80.0;
+    let card_height = avatar_size + 56.0;
+    let row_stride = card_height + 16.0;
     let (start_row, end_row) = visible_row_window(
         catalog.search.scroll_y,
         catalog.search.viewport_height,
@@ -829,8 +833,9 @@ fn view_search_artists_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Messag
         2,
     );
 
+    let (top_spacer, bottom_spacer) =
+        crate::views::virtual_spacers(start_row, end_row, total_rows, card_height, 16.0);
     let mut grid_col = column![].spacing(16);
-    let top_spacer = start_row as f32 * row_stride;
     if top_spacer > 0.0 {
         grid_col = grid_col.push(vertical_space().height(Length::Fixed(top_spacer)));
     }
@@ -891,6 +896,7 @@ fn view_search_artists_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Messag
             let artist_obj = artist.clone();
             let card_btn = button(card_content)
                 .width(Length::Fixed(card_width))
+                .height(Length::Fixed(card_height))
                 .padding(Padding {
                     top: 12.0,
                     right: 8.0,
@@ -905,7 +911,6 @@ fn view_search_artists_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Messag
         grid_col = grid_col.push(artist_row);
     }
 
-    let bottom_spacer = (total_rows.saturating_sub(end_row)) as f32 * row_stride;
     if bottom_spacer > 0.0 {
         grid_col = grid_col.push(vertical_space().height(Length::Fixed(bottom_spacer)));
     }
@@ -923,7 +928,8 @@ fn view_search_playlists_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Mess
     let playlists = &catalog.search.playlists;
     let total = playlists.len();
     let total_rows = total.div_ceil(cols);
-    let row_stride = cover_size + 100.0;
+    let card_height = cover_size + cards::COLLECTION_ALBUM_CARD_EXTRA_HEIGHT;
+    let row_stride = card_height + 16.0;
     let (start_row, end_row) = visible_row_window(
         catalog.search.scroll_y,
         catalog.search.viewport_height,
@@ -933,8 +939,9 @@ fn view_search_playlists_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Mess
         2,
     );
 
+    let (top_spacer, bottom_spacer) =
+        crate::views::virtual_spacers(start_row, end_row, total_rows, card_height, 16.0);
     let mut grid_col = column![].spacing(16);
-    let top_spacer = start_row as f32 * row_stride;
     if top_spacer > 0.0 {
         grid_col = grid_col.push(vertical_space().height(Length::Fixed(top_spacer)));
     }
@@ -958,7 +965,6 @@ fn view_search_playlists_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Mess
         grid_col = grid_col.push(playlist_row);
     }
 
-    let bottom_spacer = (total_rows.saturating_sub(end_row)) as f32 * row_stride;
     if bottom_spacer > 0.0 {
         grid_col = grid_col.push(vertical_space().height(Length::Fixed(bottom_spacer)));
     }

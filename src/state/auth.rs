@@ -18,6 +18,9 @@ pub enum AuthState {
     Authenticated {
         user_id: u64,
         email: Option<String>,
+        username: Option<String>,
+        full_name: Option<String>,
+        country_code: Option<String>,
     },
 }
 
@@ -37,6 +40,23 @@ impl AuthState {
         match self {
             Self::Authenticated { user_id, .. } => Some(*user_id),
             _ => None,
+        }
+    }
+
+    pub fn user_display_name(&self) -> &str {
+        match self {
+            Self::Authenticated {
+                full_name,
+                username,
+                email,
+                ..
+            } => full_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| username.as_deref().filter(|s| !s.trim().is_empty()))
+                .or_else(|| email.as_deref().filter(|s| !s.trim().is_empty()))
+                .unwrap_or("Tidal User"),
+            _ => "Tidal User",
         }
     }
 }

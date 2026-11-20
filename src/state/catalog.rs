@@ -194,6 +194,31 @@ pub enum NavTab {
     #[default]
     Collection,
     SaveForLater,
+    Settings,
+}
+
+/// Settings page horizontal navigation tabs, ordered by priority and coherence
+/// matching the official Tidal desktop client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Streaming,
+    General,
+    Account,
+    About,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 4] = [Self::Streaming, Self::General, Self::Account, Self::About];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Streaming => "Streaming",
+            Self::General => "General",
+            Self::Account => "Account",
+            Self::About => "About",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -487,6 +512,7 @@ pub enum ViewRoute {
     PlaylistDetail(Box<Playlist>),
     FolderDetail(Box<Folder>),
     Search,
+    Settings(SettingsTab),
 }
 
 impl Default for ViewRoute {
@@ -526,6 +552,12 @@ impl NavigationHistory {
         self.back_stack.push(self.current.clone());
         self.current = route;
         self.forward_stack.clear();
+    }
+
+    /// Update the active route in-place without modifying the back/forward stacks
+    /// (used for switching horizontal sub-tabs within Collection or Settings).
+    pub fn replace_current(&mut self, route: ViewRoute) {
+        self.current = route;
     }
 
     pub fn go_back(&mut self) -> Option<&ViewRoute> {
@@ -857,6 +889,7 @@ pub struct CatalogState {
     pub playlist_action_feedback: Option<(String, bool)>,
     pub playlist_feedback_gen: u64,
     pub track_context_menu: Option<TrackContextMenuState>,
+    pub settings_tab: SettingsTab,
     pub window_width: f32,
     pub error_message: Option<String>,
     pub history: NavigationHistory,
@@ -988,6 +1021,7 @@ impl Default for CatalogState {
             error_message: None,
             history: NavigationHistory::new(),
             track_context_menu: None,
+            settings_tab: SettingsTab::default(),
             search: SearchState::default(),
             search_debounce_gen: 0,
             hover_album_covers: HashMap::new(),
@@ -1403,7 +1437,7 @@ impl CatalogState {
             }
             SearchTab::Artists => {
                 let (cols, _, avatar_size) = self.calculate_artist_grid_layout();
-                let row_stride = avatar_size + 80.0;
+                let row_stride = avatar_size + 72.0;
                 let first_row = (scroll_y / row_stride).floor() as usize;
                 let visible_rows = ((viewport_h / row_stride).ceil() as usize).max(1);
                 let start_idx = first_row.saturating_sub(1) * cols;
@@ -2258,7 +2292,7 @@ impl CatalogState {
         }
 
         let (cols, _, avatar_size) = self.calculate_artist_grid_layout();
-        let row_stride = avatar_size + 80.0;
+        let row_stride = avatar_size + 72.0;
 
         let first_visible_row = (self.artists_scroll_y / row_stride).floor() as usize;
         let viewport_h = if self.artists_viewport_height > 0.0 {
@@ -3284,6 +3318,72 @@ mod tests {
         let mut history = NavigationHistory::new();
         history.navigate_to(ViewRoute::Collection(CollectionTab::Tracks)); // Already on Tracks
         assert!(!history.can_go_back());
+    }
+
+    #[test]
+    fn test_settings_tabs_and_history_navigation() {
+        assert_eq!(
+            SettingsTab::ALL,
+            [
+                SettingsTab::Streaming,
+                SettingsTab::General,
+                SettingsTab::Account,
+                SettingsTab::About,
+            ]
+        );
+        assert_eq!(SettingsTab::Streaming.label(), "Streaming");
+        assert_eq!(SettingsTab::General.label(), "General");
+        assert_eq!(SettingsTab::Account.label(), "Account");
+        assert_eq!(SettingsTab::About.label(), "About");
+
+        // Switching sub-tabs via replace_current must preserve back/forward stacks
+        let mut history = NavigationHistory::new();
+        history.navigate_to(ViewRoute::Search);
+        history.navigate_to(ViewRoute::Settings(SettingsTab::Streaming));
+        history.go_back(); // Current = Search, forward = [Settings(Streaming)]
+        history.go_forward(); // Current = Settings(Streaming), back = [Collection(Tracks), Search]
+        assert!(history.can_go_back());
+        assert!(!history.can_go_forward());
+
+        // Switching sub-tabs within Settings must not push onto back_stack
+        history.replace_current(ViewRoute::Settings(SettingsTab::Account));
+        assert_eq!(
+            history.go_back(),
+            Some(&ViewRoute::Search),
+            "Back from Settings sub-tab must return to previous section"
+        );
+        assert_eq!(
+            history.go_forward(),
+            Some(&ViewRoute::Settings(SettingsTab::Account))
+        );
+
+        // Switching sub-tabs within Collection must preserve both back and forward stacks
+        history.go_back(); // Search
+        history.go_back(); // Collection(Tracks), forward = [Settings(Account), Search]
+        history.replace_current(ViewRoute::Collection(CollectionTab::Albums));
+        assert!(!history.can_go_back());
+        assert!(history.can_go_forward());
+        assert_eq!(history.go_forward(), Some(&ViewRoute::Search));
+
+        // Entering a detail view after switching sub-tabs must push onto back_stack
+        history.go_back(); // Collection(Albums)
+        let folder = Folder {
+            id: "f1".into(),
+            name: "Folder".into(),
+            total_number_of_items: 1,
+            created_at: None,
+            last_modified_at: None,
+        };
+        history.navigate_to(ViewRoute::FolderDetail(Box::new(folder.clone())));
+        assert!(history.can_go_back());
+        assert_eq!(
+            history.go_back(),
+            Some(&ViewRoute::Collection(CollectionTab::Albums))
+        );
+        assert_eq!(
+            history.go_forward(),
+            Some(&ViewRoute::FolderDetail(Box::new(folder)))
+        );
     }
 
     #[test]

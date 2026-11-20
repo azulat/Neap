@@ -45,12 +45,8 @@ fn nav_item<'a>(
 }
 
 pub fn view_sidebar<'a>(auth_state: &'a AuthState, current_tab: NavTab) -> Element<'a, Message> {
-    let (user_id, email) = match auth_state {
-        AuthState::Authenticated { user_id, email } => (*user_id, email.as_deref()),
-        _ => (0, None),
-    };
-
-    let user_display = email.unwrap_or("Tidal User");
+    let user_id = auth_state.user_id().unwrap_or(0);
+    let user_display = auth_state.user_display_name();
 
     let brand_header = row![
         text("Neap")
@@ -96,30 +92,38 @@ pub fn view_sidebar<'a>(auth_state: &'a AuthState, current_tab: NavTab) -> Eleme
             current_tab,
             false,
         ),
-    ]
-    .spacing(4);
-
-    let user_footer = column![
-        footer_divider,
-        vertical_space().height(6),
-        text(user_display)
-            .size(12)
-            .font(theme::FONT_MONO)
-            .color(theme::COLOR_TEXT_PRIMARY),
-        text(format!("User: {user_id}"))
-            .size(10)
-            .font(theme::FONT_MONO)
-            .color(theme::COLOR_TEXT_MUTED),
-        vertical_space().height(6),
-        with_pointer(
-            button(text("Log out").size(11).font(theme::FONT_MONO))
-                .width(Length::Fill)
-                .padding([6, 10])
-                .on_press(Message::Logout)
-                .style(theme::secondary_button),
+        nav_item(
+            icons::ICON_SETTINGS,
+            "Settings",
+            NavTab::Settings,
+            current_tab,
+            true,
         ),
     ]
     .spacing(4);
+
+    let user_summary = with_pointer(
+        button(
+            column![
+                text(user_display)
+                    .size(12)
+                    .font(theme::FONT_MONO)
+                    .shaping(theme::text_shaping(user_display))
+                    .color(theme::COLOR_TEXT_PRIMARY),
+                text(format!("User: {user_id}"))
+                    .size(10)
+                    .font(theme::FONT_MONO)
+                    .color(theme::COLOR_TEXT_MUTED),
+            ]
+            .spacing(2),
+        )
+        .width(Length::Fill)
+        .padding([6, 8])
+        .on_press(Message::OpenAccountSettings)
+        .style(theme::nav_button(false)),
+    );
+
+    let user_footer = column![footer_divider, vertical_space().height(4), user_summary].spacing(4);
 
     let sidebar_col = column![
         brand_header,

@@ -6,6 +6,7 @@ pub mod message;
 pub mod platform;
 pub mod pointer;
 pub mod state;
+pub mod storage;
 pub mod theme;
 pub mod views;
 
@@ -40,9 +41,23 @@ pub fn main() -> iced::Result {
 
     tracing::info!("Starting Neap client...");
 
+    if let Err(err) = storage::StoragePaths::ensure_dirs_exist() {
+        tracing::warn!("Failed to initialize storage directories: {}", err);
+    }
+
+    let settings = storage::UserSettings::load_or_default();
+    let initial_size = iced::Size::new(settings.window_width, settings.window_height);
+    let initial_position = match (settings.window_x, settings.window_y) {
+        (Some(x), Some(y)) => {
+            iced::window::Position::Specific(iced::Point::new(x as f32, y as f32))
+        }
+        _ => iced::window::Position::Centered,
+    };
+
     iced::application("Neap", Neap::update, Neap::view)
         .window(iced::window::Settings {
-            size: iced::Size::new(1280.0, 800.0),
+            size: initial_size,
+            position: initial_position,
             min_size: Some(iced::Size::new(900.0, 600.0)),
             ..Default::default()
         })

@@ -20,7 +20,7 @@ pub use models::{
     AlbumTracksResponse, Artist, ArtistAlbumsResponse, ArtistBio, ArtistTracksResponse,
     AudioQuality, BtsManifest, CompactAlbum, CompactArtist, CompactTrack, FavoriteAlbumItem,
     FavoriteAlbumsResponse, FavoriteArtistItem, FavoriteArtistsResponse, FavoriteTrackItem,
-    FavoriteTracksResponse, Folder, FolderCollectionResponse, MediaMetadata, PaginatedPage,
-    PlaybackInfo, PlaybackStream, Playlist, PlaylistCreator, PlaylistItem, RawFolderOrPlaylistItem,
-    TidalQualityTier, Track, TrackSearchResult,
+    FavoriteTracksResponse, Folder, FolderCollectionResponse, GlobalSearchResult, MediaMetadata,
+    PaginatedPage, PlaybackInfo, PlaybackStream, Playlist, PlaylistCreator, PlaylistItem,
+    RawFolderOrPlaylistItem, SearchResult, TidalQualityTier, Track, TrackSearchResult,
 };

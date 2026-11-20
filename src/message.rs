@@ -9,10 +9,20 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::state::{
-    AlbumSortColumn, CollectionTab, DiscographyFilter, NavTab, PlaylistSortColumn, TrackSortColumn,
+    AlbumSortColumn, CollectionTab, DiscographyFilter, NavTab, PlaylistSortColumn, SearchTab,
+    TrackSortColumn,
 };
 
 pub type SearchIndexPayload = (Vec<CompactTrack>, Vec<CompactAlbum>, Vec<CompactArtist>);
+
+#[derive(Debug, Clone)]
+pub enum SearchResultsPayload {
+    All(api::GlobalSearchResult),
+    Tracks(api::SearchResult<api::Track>),
+    Albums(api::SearchResult<api::Album>),
+    Artists(api::SearchResult<api::Artist>),
+    Playlists(api::SearchResult<api::Playlist>),
+}
 
 #[derive(Debug, Clone)]
 pub enum CoverLoadOutcome {
@@ -207,8 +217,17 @@ pub enum Message {
         outcome: CoverLoadOutcome,
     },
 
+    // Global Catalog Search
+    SearchInputChanged(String),
+    SearchSubmit,
+    SearchClear,
+    SearchSelectTab(SearchTab),
+    SearchDebounceTick(u64),
+    SearchResultsLoaded(Result<SearchResultsPayload, String>),
+
     // Window & Viewport
     WindowResized(f32, f32),
+    WindowMoved(i32, i32),
 
     // Transport & Playback Controls
     TogglePlayPause,

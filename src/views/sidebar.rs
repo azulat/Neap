@@ -5,6 +5,7 @@ use iced::{Alignment, Element, Length};
 
 use crate::icons;
 use crate::message::Message;
+use crate::pointer::with_pointer;
 use crate::state::{AuthState, NavTab};
 use crate::theme;
 
@@ -37,7 +38,7 @@ fn nav_item<'a>(
         .style(theme::nav_button(is_active));
 
     if enabled {
-        btn.on_press(Message::SelectTab(tab)).into()
+        with_pointer(btn.on_press(Message::SelectTab(tab)))
     } else {
         btn.into()
     }
@@ -76,7 +77,7 @@ pub fn view_sidebar<'a>(auth_state: &'a AuthState, current_tab: NavTab) -> Eleme
         "Search",
         NavTab::Search,
         current_tab,
-        false,
+        true,
     )]
     .spacing(4);
 
@@ -110,11 +111,13 @@ pub fn view_sidebar<'a>(auth_state: &'a AuthState, current_tab: NavTab) -> Eleme
             .font(theme::FONT_MONO)
             .color(theme::COLOR_TEXT_MUTED),
         vertical_space().height(6),
-        button(text("Log out").size(11).font(theme::FONT_MONO))
-            .width(Length::Fill)
-            .padding([6, 10])
-            .on_press(Message::Logout)
-            .style(theme::secondary_button),
+        with_pointer(
+            button(text("Log out").size(11).font(theme::FONT_MONO))
+                .width(Length::Fill)
+                .padding([6, 10])
+                .on_press(Message::Logout)
+                .style(theme::secondary_button),
+        ),
     ]
     .spacing(4);
 

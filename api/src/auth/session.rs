@@ -35,6 +35,25 @@ impl AuthSession {
         }
     }
 
+    /// Create a refreshed session from a refresh token response, preserving the existing
+    /// `refresh_token`, `user`, and `client_id` if omitted by the server response.
+    ///
+    /// Per RFC 6749 Section 6, the OAuth authorization server is not required to re-issue
+    /// a new refresh token, in which case the existing refresh token must be retained.
+    pub fn from_refresh(token: TokenResponse, prev: &Self) -> Self {
+        let margin_secs = token.expires_in.saturating_sub(60);
+        let expires_at = SystemTime::now() + Duration::from_secs(margin_secs);
+
+        Self {
+            client_id: prev.client_id.clone(),
+            access_token: token.access_token,
+            refresh_token: token.refresh_token.or_else(|| prev.refresh_token.clone()),
+            token_type: token.token_type,
+            expires_at,
+            user: token.user.or_else(|| prev.user.clone()),
+        }
+    }
+
     /// Check if the access token has expired or is close to expiring.
     pub fn is_expired(&self) -> bool {
         SystemTime::now() >= self.expires_at
@@ -124,5 +143,48 @@ mod tests {
         assert_eq!(session.client_id.as_deref(), Some("client_id"));
         assert!(!session.is_expired());
         assert_eq!(session.bearer_header(), "Bearer test_token");
+    }
+
+    #[test]
+    fn test_auth_session_from_refresh_preserves_refresh_token_and_user() {
+        let original_token = TokenResponse {
+            access_token: "old_access".into(),
+            refresh_token: Some("persistent_refresh".into()),
+            token_type: "Bearer".into(),
+            expires_in: 3600,
+            user: Some(UserInfo {
+                user_id: 12345,
+                email: Some("test@example.com".into()),
+                country_code: Some("US".into()),
+                full_name: None,
+                username: None,
+            }),
+        };
+        let prev_session =
+            AuthSession::from_token_response(original_token, Some("client_id".into()));
+
+        // Server refresh response without refresh_token and without user (standard Tidal behavior)
+        let refresh_resp = TokenResponse {
+            access_token: "new_access".into(),
+            refresh_token: None,
+            token_type: "Bearer".into(),
+            expires_in: 14400,
+            user: None,
+        };
+
+        let refreshed_session = AuthSession::from_refresh(refresh_resp, &prev_session);
+        assert_eq!(refreshed_session.access_token, "new_access");
+        assert_eq!(
+            refreshed_session.refresh_token.as_deref(),
+            Some("persistent_refresh")
+        );
+        assert_eq!(refreshed_session.client_id.as_deref(), Some("client_id"));
+        assert!(refreshed_session.user.is_some());
+        assert_eq!(refreshed_session.user.as_ref().unwrap().user_id, 12345);
+        assert_eq!(
+            refreshed_session.user.as_ref().unwrap().email.as_deref(),
+            Some("test@example.com")
+        );
+        assert!(!refreshed_session.is_expired());
     }
 }

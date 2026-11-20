@@ -8,8 +8,8 @@ pub mod queue;
 pub use auth::AuthState;
 pub use catalog::{
     AlbumSortColumn, CatalogState, CollectionTab, DiscographyFilter, DisplayAlbum, DisplayArtist,
-    DisplayTrack, NavTab, NavigationHistory, PlaylistSortColumn, SortDirection, TrackSortColumn,
-    ViewRoute, MAX_CACHED_COVERS, PAGE_SIZE,
+    DisplayTrack, NavTab, NavigationHistory, PlaylistSortColumn, SearchItem, SearchState,
+    SearchTab, SortDirection, TrackSortColumn, ViewRoute, MAX_CACHED_COVERS, PAGE_SIZE,
 };
 pub use playback::PlaybackState;
 pub use queue::{PlaybackQueue, RepeatMode};

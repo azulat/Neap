@@ -1,6 +1,6 @@
 use reqwest::{Client, StatusCode};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -17,8 +17,8 @@ use crate::models::playlist::{FolderCollectionResponse, Playlist, PlaylistItem};
 use crate::models::track::{
     sanitize_bio_markup, Album, AlbumTracksResponse, Artist, ArtistAlbumsResponse, ArtistBio,
     ArtistTracksResponse, AudioQuality, FavoriteAlbumsResponse, FavoriteArtistsResponse,
-    FavoriteTracksResponse, MediaMetadata, PaginatedPage, PlaybackInfo, PlaybackStream, Track,
-    TrackSearchResult,
+    FavoriteTracksResponse, GlobalSearchResult, MediaMetadata, PaginatedPage, PlaybackInfo,
+    PlaybackStream, SearchResult, Track,
 };
 
 /// Primary client for interacting with the Tidal API and authentication services.
@@ -27,6 +27,7 @@ pub struct TidalClient {
     http: Client,
     config: AuthConfig,
     session: Arc<RwLock<Option<AuthSession>>>,
+    session_file_path: Arc<RwLock<Option<PathBuf>>>,
 }
 
 impl TidalClient {
@@ -44,6 +45,7 @@ impl TidalClient {
             http,
             config,
             session: Arc::new(RwLock::new(None)),
+            session_file_path: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -114,28 +116,34 @@ impl TidalClient {
     }
 
     /// Refresh the session using the stored refresh token.
+    ///
+    /// Preserves existing `refresh_token`, `user`, and `client_id` when the
+    /// authorization server does not issue a new refresh token (RFC 6749 Section 6).
     pub async fn refresh_session(&self) -> Result<TokenResponse, ApiError> {
-        let refresh_token = {
+        let (refresh_token, prev_session) = {
             let guard = self.session.read().await;
-            guard
-                .as_ref()
-                .and_then(|s| s.refresh_token.clone())
-                .ok_or(ApiError::MissingRefreshToken)?
+            let session = guard.as_ref().ok_or(ApiError::Unauthorized)?;
+            let refresh_token = session
+                .refresh_token
+                .clone()
+                .ok_or(ApiError::MissingRefreshToken)?;
+            (refresh_token, session.clone())
         };
 
         let token_resp = refresh_access_token(&self.http, &self.config, &refresh_token).await?;
-        let new_session = AuthSession::from_token_response(
-            token_resp.clone(),
-            Some(self.config.client_id.clone()),
-        );
+        let new_session = AuthSession::from_refresh(token_resp.clone(), &prev_session);
         self.set_session(new_session).await;
         info!("Access token successfully refreshed");
+
+        // Automatically persist the refreshed session if a file path is known
+        let _ = self.save_default_session().await;
 
         Ok(token_resp)
     }
 
     /// Persist the active session to a JSON file.
     pub async fn save_session_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), ApiError> {
+        let path = path.as_ref();
         let session_opt = {
             let guard = self.session.read().await;
             guard.clone()
@@ -143,6 +151,8 @@ impl TidalClient {
 
         if let Some(session) = session_opt {
             session.save_to_file_async(path).await?;
+            let mut path_guard = self.session_file_path.write().await;
+            *path_guard = Some(path.to_path_buf());
             Ok(())
         } else {
             Err(ApiError::Unauthorized)
@@ -154,20 +164,31 @@ impl TidalClient {
         &self,
         path: P,
     ) -> Result<AuthSession, ApiError> {
+        let path = path.as_ref();
         let session = AuthSession::load_from_file_async(path).await?;
         // Validate that session was created with matching client_id
         if session.client_id.as_deref() != Some(&self.config.client_id) {
             return Err(ApiError::Unauthorized);
         }
 
+        let mut path_guard = self.session_file_path.write().await;
+        *path_guard = Some(path.to_path_buf());
+
         self.set_session(session.clone()).await;
         Ok(session)
     }
 
-    /// Persist the active session to the default system configuration location.
+    /// Persist the active session to the default or active system configuration location.
     pub async fn save_default_session(&self) -> Result<(), ApiError> {
-        let path = AuthSession::default_file_path()?;
-        self.save_session_to_file(path).await
+        let active_path = {
+            let guard = self.session_file_path.read().await;
+            guard.clone()
+        };
+        let target_path = match active_path {
+            Some(p) => p,
+            None => AuthSession::default_file_path()?,
+        };
+        self.save_session_to_file(target_path).await
     }
 
     /// Load the active session from the default system configuration location.
@@ -178,6 +199,13 @@ impl TidalClient {
 
     /// Remove the default session file (logout cleanup).
     pub async fn delete_default_session(&self) -> Result<(), ApiError> {
+        let active_path = {
+            let guard = self.session_file_path.read().await;
+            guard.clone()
+        };
+        if let Some(p) = active_path {
+            let _ = tokio::fs::remove_file(p).await;
+        }
         AuthSession::delete_default_file_async().await
     }
 
@@ -357,11 +385,159 @@ impl TidalClient {
 
     /// Search tracks by query string.
     pub async fn search_tracks(&self, query: &str, limit: u32) -> Result<Vec<Track>, ApiError> {
+        self.search_tracks_page(query, limit, 0)
+            .await
+            .map(|res| res.items)
+    }
+
+    /// Search tracks with offset pagination.
+    pub async fn search_tracks_page(
+        &self,
+        query: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<SearchResult<Track>, ApiError> {
         let (_, country, _) = self.auth_context().await?;
         let url = format!(
             "{}/search/tracks",
             self.config.api_base_url.trim_end_matches('/')
         );
+        let limit_str = limit.to_string();
+        let offset_str = offset.to_string();
+
+        let mut query_params = vec![
+            ("query", query),
+            ("limit", limit_str.as_str()),
+            ("offset", offset_str.as_str()),
+        ];
+        if let Some(ref c) = country {
+            query_params.push(("countryCode", c.as_str()));
+        }
+
+        let resp = self.send_authenticated_get(&url, &query_params).await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if status.is_success() {
+            let res: SearchResult<Track> = serde_json::from_str(&body)?;
+            Ok(res)
+        } else {
+            Err(ApiError::from_http_response(status.as_u16(), body))
+        }
+    }
+
+    /// Search albums with offset pagination.
+    pub async fn search_albums_page(
+        &self,
+        query: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<SearchResult<Album>, ApiError> {
+        let (_, country, _) = self.auth_context().await?;
+        let url = format!(
+            "{}/search/albums",
+            self.config.api_base_url.trim_end_matches('/')
+        );
+        let limit_str = limit.to_string();
+        let offset_str = offset.to_string();
+
+        let mut query_params = vec![
+            ("query", query),
+            ("limit", limit_str.as_str()),
+            ("offset", offset_str.as_str()),
+        ];
+        if let Some(ref c) = country {
+            query_params.push(("countryCode", c.as_str()));
+        }
+
+        let resp = self.send_authenticated_get(&url, &query_params).await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if status.is_success() {
+            let res: SearchResult<Album> = serde_json::from_str(&body)?;
+            Ok(res)
+        } else {
+            Err(ApiError::from_http_response(status.as_u16(), body))
+        }
+    }
+
+    /// Search artists with offset pagination.
+    pub async fn search_artists_page(
+        &self,
+        query: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<SearchResult<Artist>, ApiError> {
+        let (_, country, _) = self.auth_context().await?;
+        let url = format!(
+            "{}/search/artists",
+            self.config.api_base_url.trim_end_matches('/')
+        );
+        let limit_str = limit.to_string();
+        let offset_str = offset.to_string();
+
+        let mut query_params = vec![
+            ("query", query),
+            ("limit", limit_str.as_str()),
+            ("offset", offset_str.as_str()),
+        ];
+        if let Some(ref c) = country {
+            query_params.push(("countryCode", c.as_str()));
+        }
+
+        let resp = self.send_authenticated_get(&url, &query_params).await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if status.is_success() {
+            let res: SearchResult<Artist> = serde_json::from_str(&body)?;
+            Ok(res)
+        } else {
+            Err(ApiError::from_http_response(status.as_u16(), body))
+        }
+    }
+
+    /// Search playlists with offset pagination.
+    pub async fn search_playlists_page(
+        &self,
+        query: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<SearchResult<Playlist>, ApiError> {
+        let (_, country, _) = self.auth_context().await?;
+        let url = format!(
+            "{}/search/playlists",
+            self.config.api_base_url.trim_end_matches('/')
+        );
+        let limit_str = limit.to_string();
+        let offset_str = offset.to_string();
+
+        let mut query_params = vec![
+            ("query", query),
+            ("limit", limit_str.as_str()),
+            ("offset", offset_str.as_str()),
+        ];
+        if let Some(ref c) = country {
+            query_params.push(("countryCode", c.as_str()));
+        }
+
+        let resp = self.send_authenticated_get(&url, &query_params).await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if status.is_success() {
+            let res: SearchResult<Playlist> = serde_json::from_str(&body)?;
+            Ok(res)
+        } else {
+            Err(ApiError::from_http_response(status.as_u16(), body))
+        }
+    }
+
+    /// Global multi-category search across tracks, albums, artists, and playlists.
+    pub async fn search_all(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<GlobalSearchResult, ApiError> {
+        let (_, country, _) = self.auth_context().await?;
+        let url = format!("{}/search", self.config.api_base_url.trim_end_matches('/'));
         let limit_str = limit.to_string();
 
         let mut query_params = vec![("query", query), ("limit", limit_str.as_str())];
@@ -373,8 +549,8 @@ impl TidalClient {
         let status = resp.status();
         let body = resp.text().await?;
         if status.is_success() {
-            let res: TrackSearchResult = serde_json::from_str(&body)?;
-            Ok(res.items)
+            let res: GlobalSearchResult = serde_json::from_str(&body)?;
+            Ok(res)
         } else {
             Err(ApiError::from_http_response(status.as_u16(), body))
         }

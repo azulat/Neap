@@ -4,13 +4,14 @@ use api::{
     Album, Artist, CompactAlbum, CompactArtist, CompactTrack, Folder, PaginatedPage, Playlist,
     PlaylistItem, Track,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 pub const PAGE_SIZE: u32 = 30;
 pub const MAX_CACHED_COVERS: usize = 30;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackSortColumn {
     Title,
     Artist,
@@ -31,7 +32,7 @@ impl TrackSortColumn {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AlbumSortColumn {
     #[default]
     DateAdded,
@@ -99,7 +100,7 @@ impl std::fmt::Display for AlbumSortColumn {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PlaylistSortColumn {
     #[default]
     DateUpdated,
@@ -153,7 +154,7 @@ pub struct TrackContextMenuState {
     pub position: iced::Point,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortDirection {
     Ascending,
     Descending,
@@ -221,6 +222,120 @@ impl CollectionTab {
             Self::Albums | Self::Tracks | Self::Artists | Self::Playlists
         )
     }
+}
+
+/// Search category navigation tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchTab {
+    #[default]
+    All,
+    Albums,
+    Tracks,
+    Artists,
+    Playlists,
+}
+
+impl SearchTab {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Albums,
+        Self::Tracks,
+        Self::Artists,
+        Self::Playlists,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Albums => "Albums",
+            Self::Tracks => "Tracks",
+            Self::Artists => "Artists",
+            Self::Playlists => "Playlists",
+        }
+    }
+}
+
+/// Standardized item wrapper for the "All" search tab.
+#[derive(Debug, Clone)]
+pub enum SearchItem {
+    Track(Track),
+    Album(Album),
+    Artist(Artist),
+    Playlist(Playlist),
+}
+
+impl SearchItem {
+    pub fn item_type_label(&self) -> &'static str {
+        match self {
+            Self::Track(_) => "TRACK",
+            Self::Album(_) => "ALBUM",
+            Self::Artist(_) => "ARTIST",
+            Self::Playlist(_) => "PLAYLIST",
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Track(t) => t.title.as_str(),
+            Self::Album(a) => a.title.as_str(),
+            Self::Artist(ar) => ar.name.as_str(),
+            Self::Playlist(p) => p.title.as_str(),
+        }
+    }
+
+    pub fn creator(&self) -> &str {
+        match self {
+            Self::Track(t) => t.artist_name(),
+            Self::Album(a) => a.artist_name(),
+            Self::Artist(_) => "Artist",
+            Self::Playlist(p) => p.creator_name(),
+        }
+    }
+
+    pub fn context_info(&self) -> String {
+        match self {
+            Self::Track(t) => t.album_title().to_string(),
+            Self::Album(a) => a.release_year().to_string(),
+            Self::Artist(_) => "—".to_string(),
+            Self::Playlist(p) => match p.number_of_tracks {
+                Some(n) => format!("{n} tracks"),
+                None => "—".to_string(),
+            },
+        }
+    }
+
+    pub fn meta_info(&self) -> String {
+        match self {
+            Self::Track(t) => t.formatted_duration(),
+            Self::Album(a) => match a.number_of_tracks {
+                Some(n) => format!("{n} trk"),
+                None => "—".to_string(),
+            },
+            Self::Artist(_) => "—".to_string(),
+            Self::Playlist(p) => match p.duration {
+                Some(d) => api::format_duration_secs(d),
+                None => "—".to_string(),
+            },
+        }
+    }
+}
+
+/// Global Tidal catalog search state.
+#[derive(Debug, Clone, Default)]
+pub struct SearchState {
+    pub query: String,
+    pub active_tab: SearchTab,
+    pub is_loading: bool,
+    pub error: Option<String>,
+    pub all_items: Vec<SearchItem>,
+    pub tracks: Vec<Track>,
+    pub albums: Vec<Album>,
+    pub artists: Vec<Artist>,
+    pub playlists: Vec<Playlist>,
+    pub total_tracks: u64,
+    pub total_albums: u64,
+    pub total_artists: u64,
+    pub total_playlists: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -612,6 +727,8 @@ pub struct CatalogState {
     pub window_width: f32,
     pub error_message: Option<String>,
     pub history: NavigationHistory,
+    pub search: SearchState,
+    pub search_debounce_gen: u64,
 }
 
 impl Default for CatalogState {
@@ -720,6 +837,8 @@ impl Default for CatalogState {
             error_message: None,
             history: NavigationHistory::new(),
             track_context_menu: None,
+            search: SearchState::default(),
+            search_debounce_gen: 0,
         }
     }
 }
@@ -727,6 +846,132 @@ impl Default for CatalogState {
 impl CatalogState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_search_query(&mut self, query: impl Into<String>) {
+        self.search.query = query.into();
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search.query.clear();
+        self.search.all_items.clear();
+        self.search.tracks.clear();
+        self.search.albums.clear();
+        self.search.artists.clear();
+        self.search.playlists.clear();
+        self.search.total_tracks = 0;
+        self.search.total_albums = 0;
+        self.search.total_artists = 0;
+        self.search.total_playlists = 0;
+        self.search.error = None;
+    }
+
+    pub fn set_search_tab(&mut self, tab: SearchTab) {
+        self.search.active_tab = tab;
+    }
+
+    pub fn count_for_search_tab(&self, tab: SearchTab) -> Option<u64> {
+        match tab {
+            SearchTab::All => {
+                let sum = self.search.total_tracks
+                    + self.search.total_albums
+                    + self.search.total_artists
+                    + self.search.total_playlists;
+                if sum > 0 {
+                    Some(sum)
+                } else {
+                    None
+                }
+            }
+            SearchTab::Albums => (self.search.total_albums > 0).then_some(self.search.total_albums),
+            SearchTab::Tracks => (self.search.total_tracks > 0).then_some(self.search.total_tracks),
+            SearchTab::Artists => {
+                (self.search.total_artists > 0).then_some(self.search.total_artists)
+            }
+            SearchTab::Playlists => {
+                (self.search.total_playlists > 0).then_some(self.search.total_playlists)
+            }
+        }
+    }
+
+    pub fn set_search_results_all(&mut self, global: api::GlobalSearchResult) {
+        let mut all_items = Vec::new();
+
+        self.search.artists.clear();
+        if let Some(res) = global.artists {
+            self.search.total_artists = res.total_number_of_items;
+            for artist in res.items {
+                all_items.push(SearchItem::Artist(artist.clone()));
+                self.search.artists.push(artist);
+            }
+        } else {
+            self.search.total_artists = 0;
+        }
+
+        self.search.tracks.clear();
+        if let Some(res) = global.tracks {
+            self.search.total_tracks = res.total_number_of_items;
+            for track in res.items {
+                all_items.push(SearchItem::Track(track.clone()));
+                self.search.tracks.push(track);
+            }
+        } else {
+            self.search.total_tracks = 0;
+        }
+
+        self.search.albums.clear();
+        if let Some(res) = global.albums {
+            self.search.total_albums = res.total_number_of_items;
+            for album in res.items {
+                all_items.push(SearchItem::Album(album.clone()));
+                self.search.albums.push(album);
+            }
+        } else {
+            self.search.total_albums = 0;
+        }
+
+        self.search.playlists.clear();
+        if let Some(res) = global.playlists {
+            self.search.total_playlists = res.total_number_of_items;
+            for playlist in res.items {
+                all_items.push(SearchItem::Playlist(playlist.clone()));
+                self.search.playlists.push(playlist);
+            }
+        } else {
+            self.search.total_playlists = 0;
+        }
+
+        self.search.all_items = all_items;
+        self.search.is_loading = false;
+        self.search.error = None;
+    }
+
+    pub fn set_search_results_tracks(&mut self, res: api::SearchResult<Track>) {
+        self.search.total_tracks = res.total_number_of_items;
+        self.search.tracks = res.items;
+        self.search.is_loading = false;
+        self.search.error = None;
+    }
+
+    pub fn set_search_results_albums(&mut self, res: api::SearchResult<Album>) {
+        self.search.total_albums = res.total_number_of_items;
+        self.search.albums = res.items;
+        self.search.is_loading = false;
+        self.search.error = None;
+    }
+
+    pub fn set_search_results_artists(&mut self, res: api::SearchResult<Artist>) {
+        self.search.total_artists = res.total_number_of_items;
+        self.search.artists = res.items;
+        self.search.is_loading = false;
+        self.search.error = None;
+    }
+
+    pub fn set_search_results_playlists(&mut self, res: api::SearchResult<Playlist>) {
+        self.search.total_playlists = res.total_number_of_items;
+        self.search.playlists = res.items;
+        self.search.is_loading = false;
+        self.search.error = None;
     }
 
     pub fn set_tab(&mut self, tab: NavTab) {
@@ -1333,6 +1578,10 @@ impl CatalogState {
         if self.selected_artist.is_some() && self.artist_albums.iter().any(|a| a.id == album_id) {
             return true;
         }
+        if self.current_tab == NavTab::Search && self.search.albums.iter().any(|a| a.id == album_id)
+        {
+            return true;
+        }
         false
     }
 
@@ -1345,6 +1594,11 @@ impl CatalogState {
             }
             if self.selected_artist.is_some() {
                 for a in &self.artist_albums {
+                    lock.insert(a.id);
+                }
+            }
+            if self.current_tab == NavTab::Search {
+                for a in &self.search.albums {
                     lock.insert(a.id);
                 }
             }
@@ -1508,6 +1762,11 @@ impl CatalogState {
         if self.selected_artist.as_ref().map(|a| a.id) == Some(artist_id) {
             return true;
         }
+        if self.current_tab == NavTab::Search
+            && self.search.artists.iter().any(|a| a.id == artist_id)
+        {
+            return true;
+        }
         false
     }
 
@@ -1517,6 +1776,11 @@ impl CatalogState {
             lock.extend(&self.visible_artist_ids);
             if let Some(ref selected) = self.selected_artist {
                 lock.insert(selected.id);
+            }
+            if self.current_tab == NavTab::Search {
+                for a in &self.search.artists {
+                    lock.insert(a.id);
+                }
             }
         }
     }
@@ -2082,6 +2346,11 @@ impl CatalogState {
         if self.selected_playlist.as_ref().map(|p| p.uuid.as_str()) == Some(uuid) {
             return true;
         }
+        if self.current_tab == NavTab::Search
+            && self.search.playlists.iter().any(|p| p.uuid == uuid)
+        {
+            return true;
+        }
         false
     }
 
@@ -2091,6 +2360,11 @@ impl CatalogState {
             lock.extend(self.visible_playlist_uuids.iter().cloned());
             if let Some(ref selected) = self.selected_playlist {
                 lock.insert(selected.uuid.clone());
+            }
+            if self.current_tab == NavTab::Search {
+                for p in &self.search.playlists {
+                    lock.insert(p.uuid.clone());
+                }
             }
         }
     }
@@ -4003,5 +4277,134 @@ mod tests {
         state.playlists_scroll_y = 200.0;
         state.close_folder_detail();
         assert_eq!(state.playlists_scroll_y, 0.0);
+    }
+
+    #[test]
+    fn test_search_tab_order_and_labels() {
+        assert_eq!(
+            SearchTab::ALL,
+            [
+                SearchTab::All,
+                SearchTab::Albums,
+                SearchTab::Tracks,
+                SearchTab::Artists,
+                SearchTab::Playlists,
+            ]
+        );
+        assert_eq!(SearchTab::All.label(), "All");
+        assert_eq!(SearchTab::Albums.label(), "Albums");
+        assert_eq!(SearchTab::Tracks.label(), "Tracks");
+        assert_eq!(SearchTab::Artists.label(), "Artists");
+        assert_eq!(SearchTab::Playlists.label(), "Playlists");
+    }
+
+    #[test]
+    fn test_search_state_and_all_results_population() {
+        let mut state = CatalogState::new();
+        state.set_search_query("test query");
+        assert_eq!(state.search.query, "test query");
+
+        let global = api::GlobalSearchResult {
+            artists: Some(api::SearchResult {
+                limit: 10,
+                offset: 0,
+                total_number_of_items: 1,
+                items: vec![Artist {
+                    id: 1,
+                    name: "Pink Floyd".into(),
+                    picture: None,
+                }],
+            }),
+            albums: Some(api::SearchResult {
+                limit: 10,
+                offset: 0,
+                total_number_of_items: 1,
+                items: vec![Album {
+                    id: 101,
+                    title: "The Dark Side of the Moon".into(),
+                    cover: None,
+                    release_date: Some("1973-03-01".into()),
+                    artist: None,
+                    artists: vec![],
+                    number_of_tracks: Some(10),
+                    duration: Some(2580),
+                    audio_quality: None,
+                    media_metadata: None,
+                    explicit: false,
+                    album_type: None,
+                }],
+            }),
+            tracks: Some(api::SearchResult {
+                limit: 10,
+                offset: 0,
+                total_number_of_items: 1,
+                items: vec![Track {
+                    id: 1001,
+                    title: "Time".into(),
+                    duration: 425,
+                    artist: None,
+                    artists: vec![],
+                    album: None,
+                    track_number: Some(4),
+                    volume_number: Some(1),
+                    audio_quality: None,
+                    media_metadata: None,
+                    audio_modes: vec![],
+                    explicit: false,
+                    replay_gain: None,
+                    date_added: None,
+                }],
+            }),
+            playlists: Some(api::SearchResult {
+                limit: 10,
+                offset: 0,
+                total_number_of_items: 1,
+                items: vec![Playlist {
+                    uuid: "pl-1".into(),
+                    title: "Psychedelic Rock".into(),
+                    description: None,
+                    creator: None,
+                    duration: Some(3600),
+                    number_of_tracks: Some(20),
+                    number_of_videos: None,
+                    image: None,
+                    square_image: None,
+                    custom_image_url: None,
+                    created: None,
+                    last_updated: None,
+                }],
+            }),
+        };
+
+        state.set_search_results_all(global);
+
+        assert_eq!(state.search.all_items.len(), 4);
+        assert_eq!(state.count_for_search_tab(SearchTab::All), Some(4));
+        assert_eq!(state.count_for_search_tab(SearchTab::Albums), Some(1));
+        assert_eq!(state.count_for_search_tab(SearchTab::Tracks), Some(1));
+        assert_eq!(state.count_for_search_tab(SearchTab::Artists), Some(1));
+        assert_eq!(state.count_for_search_tab(SearchTab::Playlists), Some(1));
+
+        // Test item fields
+        assert_eq!(state.search.all_items[0].item_type_label(), "ARTIST");
+        assert_eq!(state.search.all_items[0].title(), "Pink Floyd");
+
+        assert_eq!(state.search.all_items[1].item_type_label(), "TRACK");
+        assert_eq!(state.search.all_items[1].title(), "Time");
+
+        assert_eq!(state.search.all_items[2].item_type_label(), "ALBUM");
+        assert_eq!(
+            state.search.all_items[2].title(),
+            "The Dark Side of the Moon"
+        );
+
+        assert_eq!(state.search.all_items[3].item_type_label(), "PLAYLIST");
+        assert_eq!(state.search.all_items[3].title(), "Psychedelic Rock");
+
+        // Test clear
+        state.clear_search();
+        assert_eq!(state.search.query, "");
+        assert!(state.search.all_items.is_empty());
+        assert_eq!(state.count_for_search_tab(SearchTab::All), None);
     }
 }

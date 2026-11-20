@@ -2,6 +2,8 @@ use crate::error::ApiError;
 use base64::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::playlist::Playlist;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AudioQuality {
@@ -335,12 +337,37 @@ pub struct PaginatedPage<T> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TrackSearchResult {
-    pub limit: u32,
-    pub offset: u32,
-    pub total_number_of_items: u64,
+pub struct SearchResult<T> {
     #[serde(default)]
-    pub items: Vec<Track>,
+    pub limit: u32,
+    #[serde(default)]
+    pub offset: u32,
+    #[serde(default)]
+    pub total_number_of_items: u64,
+    #[serde(default = "Vec::new")]
+    pub items: Vec<T>,
+}
+
+impl<T> Default for SearchResult<T> {
+    fn default() -> Self {
+        Self {
+            limit: 0,
+            offset: 0,
+            total_number_of_items: 0,
+            items: Vec::new(),
+        }
+    }
+}
+
+pub type TrackSearchResult = SearchResult<Track>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalSearchResult {
+    pub artists: Option<SearchResult<Artist>>,
+    pub albums: Option<SearchResult<Album>>,
+    pub playlists: Option<SearchResult<Playlist>>,
+    pub tracks: Option<SearchResult<Track>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -787,5 +814,45 @@ mod tests {
         assert_eq!(albums.len(), 2);
         assert_eq!(albums[0].title, "Lateralus");
         assert_eq!(albums[1].title, "Collab Project");
+    }
+
+    #[test]
+    fn test_search_results_deserialization() {
+        let json = r#"{
+            "artists": {
+                "limit": 10,
+                "offset": 0,
+                "totalNumberOfItems": 1,
+                "items": [{ "id": 1, "name": "Radiohead" }]
+            },
+            "albums": {
+                "limit": 10,
+                "offset": 0,
+                "totalNumberOfItems": 1,
+                "items": [{ "id": 101, "title": "OK Computer" }]
+            },
+            "tracks": {
+                "limit": 10,
+                "offset": 0,
+                "totalNumberOfItems": 1,
+                "items": [{ "id": 1001, "title": "Karma Police", "duration": 261 }]
+            },
+            "playlists": {
+                "limit": 10,
+                "offset": 0,
+                "totalNumberOfItems": 1,
+                "items": [{ "uuid": "pl-1", "title": "Best of Radiohead" }]
+            }
+        }"#;
+
+        let global: GlobalSearchResult =
+            serde_json::from_str(json).expect("GlobalSearchResult should deserialize");
+        assert_eq!(global.artists.unwrap().items[0].name, "Radiohead");
+        assert_eq!(global.albums.unwrap().items[0].title, "OK Computer");
+        assert_eq!(global.tracks.unwrap().items[0].title, "Karma Police");
+        assert_eq!(
+            global.playlists.unwrap().items[0].title,
+            "Best of Radiohead"
+        );
     }
 }

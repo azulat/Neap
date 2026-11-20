@@ -4,8 +4,9 @@
 //! and 3-state repeat modes (Off, All, Once).
 
 use api::Track;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RepeatMode {
     #[default]
     Off,
@@ -119,6 +120,16 @@ impl PlaybackQueue {
 
     pub fn repeat_mode(&self) -> RepeatMode {
         self.repeat_mode
+    }
+
+    pub fn set_repeat_mode(&mut self, mode: RepeatMode) {
+        self.repeat_mode = mode;
+    }
+
+    pub fn set_shuffled(&mut self, shuffled: bool) {
+        if self.is_shuffled != shuffled {
+            self.toggle_shuffle();
+        }
     }
 
     pub fn cycle_repeat(&mut self) -> RepeatMode {

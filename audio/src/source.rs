@@ -248,8 +248,9 @@ impl Source for SymphoniaSource {
                 underlying_source: "SymphoniaFormat::seek",
             })?;
 
+        self.decoder.reset();
         self.refine_position(seek_res)?;
-        self.current_frame_offset += to_skip;
+        self.current_frame_offset = (self.current_frame_offset + to_skip).min(self.buffer.len());
         Ok(())
     }
 }

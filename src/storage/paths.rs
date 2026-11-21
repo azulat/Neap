@@ -88,6 +88,11 @@ impl StoragePaths {
         Self::config_dir().join("settings.json")
     }
 
+    /// Path to the persisted playback queue snapshot file (`queue.json`).
+    pub fn queue_file() -> PathBuf {
+        Self::config_dir().join("queue.json")
+    }
+
     /// Ensure that all required storage directories exist.
     pub fn ensure_dirs_exist() -> std::io::Result<()> {
         let config = Self::config_dir();
@@ -164,6 +169,9 @@ mod tests {
 
         let settings_file = StoragePaths::settings_file();
         assert_eq!(settings_file.file_name().unwrap(), "settings.json");
+
+        let queue_file = StoragePaths::queue_file();
+        assert_eq!(queue_file.file_name().unwrap(), "queue.json");
     }
 
     #[test]

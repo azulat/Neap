@@ -13,10 +13,12 @@ pub mod modal;
 pub mod overlay;
 pub mod playback_bar;
 pub mod playlists;
+pub mod queue;
 pub mod search;
 pub mod settings;
 pub mod sidebar;
 pub mod smooth_scroll;
+pub mod tab_nav;
 pub mod top_bar;
 
 pub use albums::{view_album_detail, view_albums};
@@ -34,6 +36,7 @@ pub use overlay::{
     overlay_context_menu, overlay_dropdown, overlay_modal, OverlayHost, OverlayPlacement,
 };
 pub use playback_bar::view_playback_bar;
+pub use queue::view_queue;
 pub use search::view_search;
 pub use settings::view_settings;
 pub use sidebar::view_sidebar;

@@ -47,12 +47,26 @@ impl Neap {
         playback.set_volume(settings.volume);
         playback.is_muted = settings.is_muted;
         playback.quality_tier = settings.quality_tier;
-        playback.queue.set_repeat_mode(settings.repeat_mode);
-        playback.queue.set_shuffled(settings.is_shuffled);
+
+        if settings.restore_playback_on_launch {
+            let restored_queue = crate::storage::queue::load_queue();
+            if !restored_queue.is_empty() {
+                playback.queue = restored_queue;
+            } else if let Some(ref track) = settings.last_track {
+                playback.queue.set_repeat_mode(settings.repeat_mode);
+                playback.queue.set_shuffled(settings.is_shuffled);
+                playback.queue.set_tracks(vec![track.clone()], Some(0));
+            } else {
+                playback.queue.set_repeat_mode(settings.repeat_mode);
+                playback.queue.set_shuffled(settings.is_shuffled);
+            }
+        } else {
+            playback.queue.set_repeat_mode(settings.repeat_mode);
+            playback.queue.set_shuffled(settings.is_shuffled);
+        }
 
         let restored_cover_task = if settings.restore_playback_on_launch {
-            if let Some(ref track) = settings.last_track {
-                playback.queue.set_tracks(vec![track.clone()], Some(0));
+            if let Some(track) = playback.current_track().cloned() {
                 let clamped_pos = Duration::from_millis(settings.last_position_ms)
                     .min(Duration::from_secs(track.duration));
                 playback.current_position = clamped_pos;
@@ -79,6 +93,7 @@ impl Neap {
         });
 
         let mut catalog = CatalogState::new();
+        catalog.window_width = settings.window_width;
         catalog.tracks_sort = settings.tracks_sort;
         catalog.albums_sort = settings.albums_sort;
         catalog.playlists_sort = settings.playlists_sort;
@@ -151,6 +166,16 @@ impl Neap {
         self.sync_settings_from_state();
         if let Err(err) = self.settings.save() {
             tracing::warn!("Failed to persist settings on exit: {err}");
+        }
+    }
+
+    pub fn persist_queue_async(&self) {
+        crate::storage::queue::save_queue_async(&self.playback.queue);
+    }
+
+    pub fn persist_queue_sync(&self) {
+        if let Err(err) = crate::storage::queue::save_queue_sync(&self.playback.queue) {
+            tracing::warn!("Failed to persist queue on exit: {err}");
         }
     }
 
@@ -374,6 +399,7 @@ impl Neap {
                                 let _ = tokio::fs::remove_file(legacy).await;
                             }
                         }
+                        crate::storage::queue::remove_queue_file_async().await;
                     },
                     |_| Message::CheckSavedSession,
                 )
@@ -381,6 +407,7 @@ impl Neap {
 
             // --- Navigation ---
             Message::SelectTab(tab) => {
+                self.catalog.close_queue();
                 self.catalog.close_track_context_menu();
                 self.catalog.close_album_sort_menu();
                 self.catalog.close_playlist_sort_menu();
@@ -441,6 +468,7 @@ impl Neap {
                 Task::none()
             }
             Message::SelectCollectionTab(tab) => {
+                self.catalog.close_queue();
                 self.catalog.close_track_context_menu();
                 self.catalog.close_album_sort_menu();
                 self.catalog.close_playlist_sort_menu();
@@ -496,6 +524,7 @@ impl Neap {
                 Task::none()
             }
             Message::SelectSettingsTab(tab) => {
+                self.catalog.close_queue();
                 self.catalog.close_track_context_menu();
                 self.catalog.close_album_sort_menu();
                 self.catalog.close_playlist_sort_menu();
@@ -1212,6 +1241,7 @@ impl Neap {
                 Task::none()
             }
             Message::SelectAlbum(album) => {
+                self.catalog.close_queue();
                 self.catalog.close_album_sort_menu();
                 self.catalog.close_artist_detail();
                 self.catalog.close_playlist_detail();
@@ -1329,8 +1359,9 @@ impl Neap {
             Message::PlayAlbum(album) => {
                 if !self.catalog.album_tracks.is_empty() {
                     let tracks = self.catalog.album_tracks.clone();
-                    if let Some(first) = self.playback.queue.play_sequential(tracks, 0) {
-                        return Task::done(Message::PlayTrack(first.clone()));
+                    self.playback.queue.set_context_label(Some(album.title));
+                    if let Some(first) = self.playback.queue.play_sequential(tracks, 0).cloned() {
+                        return self.play_resolved_track(first);
                     }
                 } else {
                     let album_id = album.id;
@@ -1357,8 +1388,15 @@ impl Neap {
                 match result {
                     Ok(tracks) => {
                         self.catalog.set_album_tracks(tracks.clone());
-                        if let Some(first) = self.playback.queue.play_sequential(tracks, 0) {
-                            return Task::done(Message::PlayTrack(first.clone()));
+                        let label = self
+                            .catalog
+                            .selected_album
+                            .as_ref()
+                            .map(|a| a.title.clone());
+                        self.playback.queue.set_context_label(label);
+                        if let Some(first) = self.playback.queue.play_sequential(tracks, 0).cloned()
+                        {
+                            return self.play_resolved_track(first);
                         }
                     }
                     Err(err) => {
@@ -1371,8 +1409,9 @@ impl Neap {
             Message::ShuffleAlbum(album) => {
                 if !self.catalog.album_tracks.is_empty() {
                     let tracks = self.catalog.album_tracks.clone();
-                    if let Some(first) = self.playback.queue.play_shuffled(tracks) {
-                        return Task::done(Message::PlayTrack(first.clone()));
+                    self.playback.queue.set_context_label(Some(album.title));
+                    if let Some(first) = self.playback.queue.play_shuffled(tracks).cloned() {
+                        return self.play_resolved_track(first);
                     }
                 } else {
                     let album_id = album.id;
@@ -1399,8 +1438,14 @@ impl Neap {
                 match result {
                     Ok(tracks) => {
                         self.catalog.set_album_tracks(tracks.clone());
-                        if let Some(first) = self.playback.queue.play_shuffled(tracks) {
-                            return Task::done(Message::PlayTrack(first.clone()));
+                        let label = self
+                            .catalog
+                            .selected_album
+                            .as_ref()
+                            .map(|a| a.title.clone());
+                        self.playback.queue.set_context_label(label);
+                        if let Some(first) = self.playback.queue.play_shuffled(tracks).cloned() {
+                            return self.play_resolved_track(first);
                         }
                     }
                     Err(err) => {
@@ -1602,6 +1647,7 @@ impl Neap {
                 Task::none()
             }
             Message::SelectArtist(artist) => {
+                self.catalog.close_queue();
                 self.catalog.close_album_detail();
                 self.catalog.close_playlist_detail();
                 self.catalog.close_folder_detail();
@@ -1773,11 +1819,12 @@ impl Neap {
                 if self.catalog.selected_playlist.as_ref().map(|p| &p.uuid) == Some(&playlist.uuid)
                     && !self.catalog.playlist_tracks.is_empty()
                 {
+                    self.playback.queue.set_context_label(Some(playlist.title));
                     self.playback
                         .queue
                         .set_tracks(self.catalog.playlist_tracks.clone(), Some(0));
-                    if let Some(first) = self.playback.queue.current_track() {
-                        return Task::done(Message::PlayTrack(first.clone()));
+                    if let Some(first) = self.playback.queue.current_track().cloned() {
+                        return self.play_resolved_track(first);
                     }
                 } else {
                     let client = self.client.clone();
@@ -1803,8 +1850,9 @@ impl Neap {
                     && !self.catalog.playlist_tracks.is_empty()
                 {
                     let tracks = self.catalog.playlist_tracks.clone();
-                    if let Some(first) = self.playback.queue.play_shuffled(tracks) {
-                        return Task::done(Message::PlayTrack(first.clone()));
+                    self.playback.queue.set_context_label(Some(playlist.title));
+                    if let Some(first) = self.playback.queue.play_shuffled(tracks).cloned() {
+                        return self.play_resolved_track(first);
                     }
                 } else {
                     let client = self.client.clone();
@@ -1841,9 +1889,16 @@ impl Neap {
                         {
                             self.catalog.set_playlist_tracks(tracks.clone());
                         }
+                        let label = self
+                            .catalog
+                            .selected_playlist
+                            .as_ref()
+                            .filter(|p| p.uuid == playlist_uuid)
+                            .map(|p| p.title.clone());
+                        self.playback.queue.set_context_label(label);
                         self.playback.queue.set_tracks(tracks, Some(0));
-                        if let Some(first) = self.playback.queue.current_track() {
-                            return Task::done(Message::PlayTrack(first.clone()));
+                        if let Some(first) = self.playback.queue.current_track().cloned() {
+                            return self.play_resolved_track(first);
                         }
                     }
                     Err(err) => {
@@ -1870,8 +1925,15 @@ impl Neap {
                         {
                             self.catalog.set_playlist_tracks(tracks.clone());
                         }
-                        if let Some(first) = self.playback.queue.play_shuffled(tracks) {
-                            return Task::done(Message::PlayTrack(first.clone()));
+                        let label = self
+                            .catalog
+                            .selected_playlist
+                            .as_ref()
+                            .filter(|p| p.uuid == playlist_uuid)
+                            .map(|p| p.title.clone());
+                        self.playback.queue.set_context_label(label);
+                        if let Some(first) = self.playback.queue.play_shuffled(tracks).cloned() {
+                            return self.play_resolved_track(first);
                         }
                     }
                     Err(err) => {
@@ -1887,14 +1949,16 @@ impl Neap {
                 track,
                 index,
             } => {
+                let playlist_title = playlist.title.clone();
                 if self.catalog.selected_playlist.as_ref().map(|p| &p.uuid) != Some(&playlist.uuid)
                 {
                     self.catalog.select_playlist(*playlist);
                 }
+                self.playback.queue.set_context_label(Some(playlist_title));
                 self.playback
                     .queue
                     .set_tracks(self.catalog.playlist_tracks.clone(), Some(index));
-                Task::done(Message::PlayTrack(track))
+                self.play_resolved_track(track)
             }
             Message::PlaylistTracksLoaded {
                 playlist_uuid,
@@ -2109,7 +2173,10 @@ impl Neap {
                 self.catalog.playlists_viewport_height = height;
                 self.catalog.search.viewport_height = (height - 200.0).max(300.0);
                 self.catalog.tracks_viewport_height = (height - 200.0).max(300.0);
-                if self.catalog.current_tab == NavTab::Collection {
+                self.catalog.queue_viewport_height = (height - 200.0).max(300.0);
+                if self.catalog.is_queue_open {
+                    return self.sync_and_fetch_queue_covers();
+                } else if self.catalog.current_tab == NavTab::Collection {
                     if self.catalog.collection_tab == CollectionTab::Albums
                         && self.catalog.selected_album.is_none()
                     {
@@ -2136,6 +2203,7 @@ impl Neap {
             }
             Message::WindowCloseRequested => {
                 self.persist_settings_sync();
+                self.persist_queue_sync();
                 let _ = self.player.try_send(audio::AudioCommand::Stop);
                 iced::exit()
             }
@@ -2211,12 +2279,19 @@ impl Neap {
                 };
 
                 if let Some((search_queue, pos)) = track_in_search_catalog {
+                    self.playback.queue.set_context_label(Some("Search".into()));
                     if self.playback.queue.tracks() != search_queue.as_slice() {
                         self.playback.queue.set_tracks(search_queue, Some(pos));
                     } else {
                         self.playback.queue.play_index(pos);
                     }
                 } else if let Some(pos) = track_in_artist_top {
+                    let label = self
+                        .catalog
+                        .selected_artist
+                        .as_ref()
+                        .map(|a| a.name.clone());
+                    self.playback.queue.set_context_label(label);
                     if self.playback.queue.tracks() != self.catalog.artist_top_tracks.as_slice() {
                         self.playback
                             .queue
@@ -2225,6 +2300,12 @@ impl Neap {
                         self.playback.queue.play_index(pos);
                     }
                 } else if let Some(pos) = track_in_album {
+                    let label = self
+                        .catalog
+                        .selected_album
+                        .as_ref()
+                        .map(|a| a.title.clone());
+                    self.playback.queue.set_context_label(label);
                     if self.playback.queue.tracks() != self.catalog.album_tracks.as_slice() {
                         self.playback
                             .queue
@@ -2233,6 +2314,12 @@ impl Neap {
                         self.playback.queue.play_index(pos);
                     }
                 } else if let Some(pos) = track_in_playlist {
+                    let label = self
+                        .catalog
+                        .selected_playlist
+                        .as_ref()
+                        .map(|p| p.title.clone());
+                    self.playback.queue.set_context_label(label);
                     if self.playback.queue.tracks() != self.catalog.playlist_tracks.as_slice() {
                         self.playback
                             .queue
@@ -2241,6 +2328,9 @@ impl Neap {
                         self.playback.queue.play_index(pos);
                     }
                 } else if let Some(pos) = track_in_search {
+                    self.playback
+                        .queue
+                        .set_context_label(Some("Favorites".into()));
                     let queue_tracks: Vec<Track> = search_results
                         .iter()
                         .map(|t| {
@@ -2255,6 +2345,9 @@ impl Neap {
                         .collect();
                     self.playback.queue.set_tracks(queue_tracks, Some(pos));
                 } else if let Some(pos) = track_in_favorites {
+                    self.playback
+                        .queue
+                        .set_context_label(Some("Favorites".into()));
                     if self.playback.queue.tracks() != self.catalog.favorite_tracks.as_slice() {
                         self.playback
                             .queue
@@ -2263,10 +2356,11 @@ impl Neap {
                         self.playback.queue.play_index(pos);
                     }
                 } else {
+                    self.playback.queue.set_context_label(None);
                     self.playback.queue.set_tracks(vec![track.clone()], Some(0));
                 }
 
-                self.start_track_stream(track, None, false)
+                self.play_resolved_track(track)
             }
             Message::CoverImageLoaded { track_id, decoded } => {
                 if let Some(current) = self.playback.current_track() {
@@ -2421,22 +2515,24 @@ impl Neap {
             Message::ToggleShuffle => {
                 self.playback.queue.toggle_shuffle();
                 self.persist_settings(true);
+                self.persist_queue_async();
                 Task::none()
             }
             Message::ToggleRepeat => {
                 self.playback.queue.cycle_repeat();
                 self.persist_settings(true);
+                self.persist_queue_async();
                 Task::none()
             }
             Message::NextTrack => {
-                if let Some(next_track) = self.playback.queue.advance_next(false) {
-                    return Task::done(Message::PlayTrack(next_track.clone()));
+                if let Some(next_track) = self.playback.queue.advance_next(false).cloned() {
+                    return self.play_resolved_track(next_track);
                 }
                 Task::none()
             }
             Message::PreviousTrack => {
-                if let Some(prev_track) = self.playback.queue.advance_previous() {
-                    return Task::done(Message::PlayTrack(prev_track.clone()));
+                if let Some(prev_track) = self.playback.queue.advance_previous().cloned() {
+                    return self.play_resolved_track(prev_track);
                 }
                 Task::none()
             }
@@ -2467,10 +2563,11 @@ impl Neap {
                 AudioEvent::TrackEnded => {
                     self.playback.status = PlaybackStatus::Stopped;
                     self.playback.current_position = Duration::ZERO;
-                    if let Some(next_track) = self.playback.queue.advance_next(true) {
-                        return Task::done(Message::PlayTrack(next_track.clone()));
+                    if let Some(next_track) = self.playback.queue.advance_next(true).cloned() {
+                        return self.play_resolved_track(next_track);
                     }
                     self.persist_settings(true);
+                    self.persist_queue_async();
                     Task::none()
                 }
                 AudioEvent::Error(err) => {
@@ -2479,6 +2576,209 @@ impl Neap {
                     Task::none()
                 }
             },
+
+            // --- Playback Queue View & Reordering ---
+            Message::ToggleQueueView => {
+                self.catalog.close_track_context_menu();
+                if self.catalog.is_queue_open {
+                    if self.catalog.history.can_go_back() {
+                        Task::done(Message::NavigateBack)
+                    } else {
+                        self.apply_route(ViewRoute::Collection(self.catalog.collection_tab))
+                    }
+                } else {
+                    self.catalog.history.navigate_to(ViewRoute::Queue);
+                    self.apply_route(ViewRoute::Queue)
+                }
+            }
+            Message::QueueScrolled(viewport) => {
+                self.catalog.queue_scroll_y = viewport.absolute_offset().y;
+                self.catalog.queue_viewport_height = viewport.bounds().height;
+                self.catalog.queue_max_scroll_y =
+                    (viewport.content_bounds().height - viewport.bounds().height).max(0.0);
+                if let Some(ref mut drag) = self.catalog.queue_drag {
+                    drag.recompute_target_index(
+                        self.catalog.queue_scroll_y,
+                        views::queue::QUEUE_CARD_STRIDE,
+                    );
+                }
+                self.sync_and_fetch_queue_covers()
+            }
+            Message::QueuePlayItem { section, index } => {
+                let target = match section {
+                    crate::state::QueueSection::Manual => {
+                        self.playback.queue.play_manual_at(index).cloned()
+                    }
+                    crate::state::QueueSection::Context => {
+                        self.playback.queue.play_context_upcoming(index).cloned()
+                    }
+                };
+                if let Some(track) = target {
+                    return self.play_resolved_track(track);
+                }
+                Task::none()
+            }
+            Message::QueueRemoveItem { section, index } => {
+                let removed = match section {
+                    crate::state::QueueSection::Manual => self.playback.queue.remove_manual(index),
+                    crate::state::QueueSection::Context => {
+                        self.playback.queue.remove_context_upcoming(index)
+                    }
+                };
+                if removed {
+                    self.persist_queue_async();
+                }
+                self.sync_and_fetch_queue_covers()
+            }
+            Message::QueueClearManual => {
+                self.playback.queue.clear_manual();
+                self.persist_queue_async();
+                self.sync_and_fetch_queue_covers()
+            }
+            Message::QueueClearUpcoming => {
+                self.playback.queue.clear_upcoming();
+                self.persist_queue_async();
+                self.sync_and_fetch_queue_covers()
+            }
+            Message::QueueDragStart {
+                section,
+                index,
+                start_y,
+                current_y,
+            } => {
+                let section_len = match section {
+                    crate::state::QueueSection::Manual => {
+                        self.playback.queue.manual_upcoming().len()
+                    }
+                    crate::state::QueueSection::Context => {
+                        self.playback.queue.context_upcoming().len()
+                    }
+                };
+                if index < section_len && section_len > 1 {
+                    self.catalog.queue_drag_settle = None;
+                    let mut drag = crate::state::QueueDragState {
+                        section,
+                        from_index: index,
+                        target_index: index,
+                        start_y,
+                        current_y,
+                        start_scroll_y: self.catalog.queue_scroll_y,
+                        section_len,
+                    };
+                    drag.recompute_target_index(
+                        self.catalog.queue_scroll_y,
+                        views::queue::QUEUE_CARD_STRIDE,
+                    );
+                    self.catalog.queue_drag = Some(drag);
+                }
+                Task::none()
+            }
+            Message::QueueDragMoved(cursor_y) => {
+                if let Some(ref mut drag) = self.catalog.queue_drag {
+                    drag.current_y = cursor_y;
+                    drag.recompute_target_index(
+                        self.catalog.queue_scroll_y,
+                        views::queue::QUEUE_CARD_STRIDE,
+                    );
+                }
+                Task::none()
+            }
+            Message::QueueDragAutoScroll(delta_y) => {
+                if self.catalog.queue_drag.is_some() && delta_y.abs() > f32::EPSILON {
+                    let estimated_max = views::queue::estimate_queue_max_scroll_y(
+                        self.playback.current_track().is_some(),
+                        self.playback.queue.manual_upcoming().len(),
+                        self.playback.queue.context_upcoming().len(),
+                        self.catalog.queue_viewport_height,
+                    );
+                    let max_scroll = if self.catalog.queue_max_scroll_y > 0.0 {
+                        self.catalog.queue_max_scroll_y
+                    } else {
+                        estimated_max
+                    };
+                    let prev_scroll = self.catalog.queue_scroll_y;
+                    let next_scroll = (prev_scroll + delta_y).clamp(0.0, max_scroll);
+                    let applied_delta = next_scroll - prev_scroll;
+                    if applied_delta.abs() > 0.05 {
+                        self.catalog.queue_scroll_y = next_scroll;
+                        if let Some(ref mut drag) = self.catalog.queue_drag {
+                            drag.recompute_target_index(
+                                self.catalog.queue_scroll_y,
+                                views::queue::QUEUE_CARD_STRIDE,
+                            );
+                        }
+                        let scroll_task = iced::widget::scrollable::scroll_by(
+                            iced::widget::scrollable::Id::new(views::queue::QUEUE_SCROLLABLE_ID),
+                            iced::widget::scrollable::AbsoluteOffset {
+                                x: 0.0,
+                                y: applied_delta,
+                            },
+                        );
+                        return Task::batch(vec![scroll_task, self.sync_and_fetch_queue_covers()]);
+                    }
+                }
+                Task::none()
+            }
+            Message::QueueDragEnd => {
+                if let Some(drag) = self.catalog.queue_drag.take() {
+                    let clamped_y = drag.clamped_offset_y(
+                        self.catalog.queue_scroll_y,
+                        views::queue::QUEUE_CARD_STRIDE,
+                    );
+                    let moved = drag.from_index != drag.target_index;
+                    let target_slot_delta = (drag.target_index as f32 - drag.from_index as f32)
+                        * views::queue::QUEUE_CARD_STRIDE;
+                    let residual_y = clamped_y - target_slot_delta;
+                    if residual_y.abs() > 0.5 || moved {
+                        self.catalog.queue_drag_settle_gen =
+                            self.catalog.queue_drag_settle_gen.wrapping_add(1);
+                        self.catalog.queue_drag_settle = Some(crate::state::QueueDragSettle {
+                            generation: self.catalog.queue_drag_settle_gen,
+                            section: drag.section,
+                            landed_index: drag.target_index,
+                            initial_offset_y: residual_y,
+                            reset_sibling_offsets: moved,
+                        });
+                    }
+                    if moved {
+                        match drag.section {
+                            crate::state::QueueSection::Manual => {
+                                self.playback
+                                    .queue
+                                    .move_manual(drag.from_index, drag.target_index);
+                            }
+                            crate::state::QueueSection::Context => {
+                                self.playback
+                                    .queue
+                                    .move_context_upcoming(drag.from_index, drag.target_index);
+                            }
+                        }
+                        self.persist_queue_async();
+                        return self.sync_and_fetch_queue_covers();
+                    }
+                }
+                Task::none()
+            }
+            Message::QueueDragCancel => {
+                if let Some(drag) = self.catalog.queue_drag.take() {
+                    let clamped_y = drag.clamped_offset_y(
+                        self.catalog.queue_scroll_y,
+                        views::queue::QUEUE_CARD_STRIDE,
+                    );
+                    if clamped_y.abs() > 0.5 {
+                        self.catalog.queue_drag_settle_gen =
+                            self.catalog.queue_drag_settle_gen.wrapping_add(1);
+                        self.catalog.queue_drag_settle = Some(crate::state::QueueDragSettle {
+                            generation: self.catalog.queue_drag_settle_gen,
+                            section: drag.section,
+                            landed_index: drag.from_index,
+                            initial_offset_y: clamped_y,
+                            reset_sibling_offsets: false,
+                        });
+                    }
+                }
+                Task::none()
+            }
 
             // --- Track Context Menu & Playlist Additions ---
             Message::OpenTrackContextMenu { track, position } => {
@@ -2495,13 +2795,18 @@ impl Neap {
             }
             Message::TrackContextMenuPlayNext(track) => {
                 self.catalog.close_track_context_menu();
-                let was_empty = self.playback.current_track().is_none()
-                    && self.playback.queue.tracks().is_empty();
+                let was_empty =
+                    self.playback.current_track().is_none() && self.playback.queue.is_empty();
                 self.playback.queue.insert_next(track.clone());
                 if was_empty {
-                    Task::done(Message::PlayTrack(track))
+                    self.play_resolved_track(track)
                 } else {
-                    Task::none()
+                    self.persist_queue_async();
+                    if self.catalog.is_queue_open {
+                        self.sync_and_fetch_queue_covers()
+                    } else {
+                        Task::none()
+                    }
                 }
             }
             Message::TrackContextMenuToggleCollection(track) => {
@@ -2810,6 +3115,7 @@ impl Neap {
     }
 
     fn apply_route(&mut self, route: ViewRoute) -> Task<Message> {
+        self.catalog.close_queue();
         self.catalog.close_track_context_menu();
         self.catalog.close_all_playlists_modal();
         self.catalog.duplicate_track_prompt = None;
@@ -3017,7 +3323,71 @@ impl Neap {
                 self.catalog.close_folder_detail();
                 Task::none()
             }
+            ViewRoute::Queue => {
+                self.catalog.is_queue_open = true;
+                self.catalog.queue_drag = None;
+                self.catalog.queue_drag_settle = None;
+                self.catalog.queue_scroll_y = 0.0;
+                self.catalog.queue_max_scroll_y = 0.0;
+                self.catalog.close_album_detail();
+                self.catalog.close_artist_detail();
+                self.catalog.close_playlist_detail();
+                self.catalog.close_folder_detail();
+                self.sync_and_fetch_queue_covers()
+            }
         }
+    }
+
+    fn play_resolved_track(&mut self, track: Track) -> Task<Message> {
+        let track = if let Some(fav) = self
+            .catalog
+            .favorite_tracks
+            .iter()
+            .find(|ft| ft.id == track.id)
+        {
+            fav.clone()
+        } else {
+            track
+        };
+        self.persist_queue_async();
+        let stream_task = self.start_track_stream(track, None, false);
+        if self.catalog.is_queue_open {
+            Task::batch([stream_task, self.sync_and_fetch_queue_covers()])
+        } else {
+            stream_task
+        }
+    }
+
+    fn sync_and_fetch_queue_covers(&mut self) -> Task<Message> {
+        let mut visible_tracks: Vec<&Track> = Vec::new();
+        if let Some(curr) = self.playback.current_track() {
+            visible_tracks.push(curr);
+        }
+        visible_tracks.extend(self.playback.queue.manual_upcoming().iter().take(15));
+        let context_upcoming = self.playback.queue.context_upcoming();
+        let viewport_h = if self.catalog.queue_viewport_height > 0.0 {
+            self.catalog.queue_viewport_height
+        } else {
+            800.0
+        };
+        let first_visible =
+            (self.catalog.queue_scroll_y / views::queue::QUEUE_CARD_STRIDE).floor() as usize;
+        let visible_rows = ((viewport_h / views::queue::QUEUE_CARD_STRIDE).ceil() as usize).max(1);
+        let start = first_visible.saturating_sub(3);
+        let end = (first_visible + visible_rows + 5).min(context_upcoming.len());
+        if start < end {
+            visible_tracks.extend(context_upcoming[start..end].iter().copied());
+        }
+
+        let missing = self.catalog.sync_visible_queue_covers(&visible_tracks);
+        if missing.is_empty() {
+            return Task::none();
+        }
+        let tasks: Vec<Task<Message>> = missing
+            .into_iter()
+            .map(|(album_id, cover_url)| self.fetch_single_album_cover(album_id, cover_url))
+            .collect();
+        Task::batch(tasks)
     }
 
     fn fetch_single_album_cover(&self, album_id: u64, cover_url: String) -> Task<Message> {
@@ -3419,7 +3789,25 @@ impl Neap {
             _ => None,
         });
 
-        Subscription::batch(vec![auth_sub, audio_sub, window_sub])
+        let queue_drag_sub = if self.catalog.queue_drag.is_some() {
+            iced::event::listen_with(|event, _status, _id| match event {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    Some(Message::QueueDragMoved(position.y))
+                }
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )) => Some(Message::QueueDragEnd),
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    ..
+                }) => Some(Message::QueueDragCancel),
+                _ => None,
+            })
+        } else {
+            Subscription::none()
+        };
+
+        Subscription::batch(vec![auth_sub, audio_sub, window_sub, queue_drag_sub])
     }
 
     pub fn view(&self) -> Element<'_, Message> {
@@ -3429,33 +3817,34 @@ impl Neap {
             AuthState::Authorizing { .. } => views::view_authorizing(&self.auth),
             AuthState::Authenticated { .. } => {
                 let current_track_id = self.playback.current_track().map(|t| t.id);
-                let content_area: Element<'_, Message> =
-                    if let Some(ref album) = self.catalog.selected_album {
-                        views::view_album_detail(&self.catalog, album, current_track_id)
-                    } else if let Some(ref artist) = self.catalog.selected_artist {
-                        views::view_artist_detail(&self.catalog, artist, current_track_id)
-                    } else if let Some(ref playlist) = self.catalog.selected_playlist {
-                        views::playlists::view_playlist_detail(
-                            &self.catalog,
-                            playlist,
-                            current_track_id,
-                        )
-                    } else if let Some(ref folder) = self.catalog.selected_folder {
-                        views::playlists::view_folder_detail(&self.catalog, folder)
-                    } else {
-                        match self.catalog.current_tab {
-                            NavTab::Collection | NavTab::SaveForLater => {
-                                views::view_collection(&self.catalog, current_track_id)
-                            }
-                            NavTab::Search => views::view_search(&self.catalog, current_track_id),
-                            NavTab::Settings => views::view_settings(
-                                self.catalog.settings_tab,
-                                &self.settings,
-                                self.playback.quality_tier,
-                                &self.auth,
-                            ),
+                let content_area: Element<'_, Message> = if self.catalog.is_queue_open {
+                    views::view_queue(&self.catalog, &self.playback)
+                } else if let Some(ref album) = self.catalog.selected_album {
+                    views::view_album_detail(&self.catalog, album, current_track_id)
+                } else if let Some(ref artist) = self.catalog.selected_artist {
+                    views::view_artist_detail(&self.catalog, artist, current_track_id)
+                } else if let Some(ref playlist) = self.catalog.selected_playlist {
+                    views::playlists::view_playlist_detail(
+                        &self.catalog,
+                        playlist,
+                        current_track_id,
+                    )
+                } else if let Some(ref folder) = self.catalog.selected_folder {
+                    views::playlists::view_folder_detail(&self.catalog, folder)
+                } else {
+                    match self.catalog.current_tab {
+                        NavTab::Collection | NavTab::SaveForLater => {
+                            views::view_collection(&self.catalog, current_track_id)
                         }
-                    };
+                        NavTab::Search => views::view_search(&self.catalog, current_track_id),
+                        NavTab::Settings => views::view_settings(
+                            self.catalog.settings_tab,
+                            &self.settings,
+                            self.playback.quality_tier,
+                            &self.auth,
+                        ),
+                    }
+                };
 
                 let viewport = column![views::view_top_bar(&self.catalog.history), content_area,]
                     .width(Length::Fill)
@@ -3533,7 +3922,12 @@ impl Neap {
 
                 let app_layout = column![
                     main_area,
-                    views::view_playback_bar(&self.playback, is_current_liked, is_menu_open),
+                    views::view_playback_bar(
+                        &self.playback,
+                        is_current_liked,
+                        is_menu_open,
+                        self.catalog.is_queue_open,
+                    ),
                 ]
                 .width(Length::Fill)
                 .height(Length::Fill);

@@ -57,15 +57,40 @@ impl SimpleRng {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueSection {
+    Manual,
+    Context,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+enum QueueHistoryItem {
+    Context(usize),
+    Manual(Box<Track>),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlaybackQueue {
+    #[serde(default)]
     tracks: Vec<Track>,
+    #[serde(default)]
     current_index: Option<usize>,
+    #[serde(default)]
+    manual_queue: Vec<Track>,
+    #[serde(default)]
+    current_manual_track: Option<Track>,
+    #[serde(default)]
+    context_label: Option<String>,
+    #[serde(default)]
     shuffle_indices: Vec<usize>,
+    #[serde(default)]
     shuffle_pos: usize,
+    #[serde(default)]
     is_shuffled: bool,
+    #[serde(default)]
     repeat_mode: RepeatMode,
-    history: Vec<usize>,
+    #[serde(default)]
+    history: Vec<QueueHistoryItem>,
 }
 
 impl PlaybackQueue {
@@ -73,10 +98,53 @@ impl PlaybackQueue {
         Self::default()
     }
 
+    /// Revalidates internal indices and shuffle permutations after loading a
+    /// persisted queue snapshot from disk so malformed data can never panic.
+    pub fn sanitize_after_load(&mut self) {
+        let len = self.tracks.len();
+        if let Some(idx) = self.current_index {
+            if idx >= len {
+                self.current_index = if len > 0 { Some(0) } else { None };
+            }
+        }
+
+        self.history.retain(|item| match item {
+            QueueHistoryItem::Context(idx) => *idx < len,
+            QueueHistoryItem::Manual(_) => true,
+        });
+
+        if self.is_shuffled {
+            let valid_perm = self.shuffle_indices.len() == len && {
+                let mut seen = vec![false; len];
+                self.shuffle_indices.iter().all(|&i| {
+                    if i < len && !seen[i] {
+                        seen[i] = true;
+                        true
+                    } else {
+                        false
+                    }
+                })
+            };
+
+            if !valid_perm {
+                self.generate_shuffle(self.current_index);
+            } else if len == 0 {
+                self.shuffle_pos = 0;
+            } else {
+                self.shuffle_pos = self.shuffle_pos.min(len - 1);
+            }
+        } else {
+            self.shuffle_indices.clear();
+            self.shuffle_pos = 0;
+        }
+    }
+
     pub fn set_tracks(&mut self, tracks: Vec<Track>, start_index: Option<usize>) {
         let len = tracks.len();
         self.tracks = tracks;
         self.current_index = start_index;
+        self.manual_queue.clear();
+        self.current_manual_track = None;
         self.history.clear();
 
         if self.is_shuffled {
@@ -89,13 +157,23 @@ impl PlaybackQueue {
 
         if let Some(idx) = start_index {
             if idx < len {
-                self.history.push(idx);
+                self.history.push(QueueHistoryItem::Context(idx));
             }
         }
     }
 
+    pub fn set_context_label(&mut self, label: Option<String>) {
+        self.context_label = label;
+    }
+
+    pub fn context_label(&self) -> Option<&str> {
+        self.context_label.as_deref()
+    }
+
     pub fn current_track(&self) -> Option<&Track> {
-        self.current_index.and_then(|idx| self.tracks.get(idx))
+        self.current_manual_track
+            .as_ref()
+            .or_else(|| self.current_index.and_then(|idx| self.tracks.get(idx)))
     }
 
     pub fn current_index(&self) -> Option<usize> {
@@ -106,12 +184,59 @@ impl PlaybackQueue {
         &self.tracks
     }
 
+    pub fn manual_upcoming(&self) -> &[Track] {
+        &self.manual_queue
+    }
+
+    /// Returns the remaining context tracks in effective playback order (sequential or shuffled).
+    pub fn context_upcoming(&self) -> Vec<&Track> {
+        if self.tracks.is_empty() {
+            return Vec::new();
+        }
+
+        if self.is_shuffled && !self.shuffle_indices.is_empty() {
+            let start = if self.current_index.is_some() {
+                (self.shuffle_pos + 1).min(self.shuffle_indices.len())
+            } else {
+                0
+            };
+            self.shuffle_indices[start..]
+                .iter()
+                .filter_map(|&idx| self.tracks.get(idx))
+                .collect()
+        } else {
+            let start = self
+                .current_index
+                .map(|c| (c + 1).min(self.tracks.len()))
+                .unwrap_or(0);
+            self.tracks[start..].iter().collect()
+        }
+    }
+
+    pub fn total_upcoming_count(&self) -> usize {
+        self.manual_queue.len() + self.context_upcoming().len()
+    }
+
+    pub fn total_upcoming_duration_secs(&self) -> u64 {
+        let manual_secs: u64 = self.manual_queue.iter().map(|t| t.duration).sum();
+        let context_secs: u64 = self
+            .context_upcoming()
+            .into_iter()
+            .map(|t| t.duration)
+            .sum();
+        manual_secs + context_secs
+    }
+
     pub fn is_empty(&self) -> bool {
         self.tracks.is_empty()
+            && self.manual_queue.is_empty()
+            && self.current_manual_track.is_none()
     }
 
     pub fn len(&self) -> usize {
         self.tracks.len()
+            + self.manual_queue.len()
+            + usize::from(self.current_manual_track.is_some())
     }
 
     pub fn is_shuffled(&self) -> bool {
@@ -177,14 +302,29 @@ impl PlaybackQueue {
         self.shuffle_pos = 0;
     }
 
-    /// Select the next track in the queue, taking repeat mode and shuffle into account.
+    /// Select the next track in the queue, prioritizing manual queue items,
+    /// then taking repeat mode and shuffle into account for context tracks.
     pub fn advance_next(&mut self, is_natural_end: bool) -> Option<&Track> {
-        if self.tracks.is_empty() {
+        if self.is_empty() {
             return None;
         }
 
         if is_natural_end && self.repeat_mode == RepeatMode::Once {
             return self.current_track();
+        }
+
+        if !self.manual_queue.is_empty() {
+            let next_manual = self.manual_queue.remove(0);
+            self.current_manual_track = Some(next_manual.clone());
+            self.history
+                .push(QueueHistoryItem::Manual(Box::new(next_manual)));
+            return self.current_manual_track.as_ref();
+        }
+
+        self.current_manual_track = None;
+
+        if self.tracks.is_empty() {
+            return None;
         }
 
         let next_idx = if self.is_shuffled && !self.shuffle_indices.is_empty() {
@@ -212,7 +352,7 @@ impl PlaybackQueue {
 
         if let Some(idx) = next_idx {
             self.current_index = Some(idx);
-            self.history.push(idx);
+            self.history.push(QueueHistoryItem::Context(idx));
             self.tracks.get(idx)
         } else {
             None
@@ -221,23 +361,39 @@ impl PlaybackQueue {
 
     /// Select the previous track in the queue or return to start of current track.
     pub fn advance_previous(&mut self) -> Option<&Track> {
-        if self.tracks.is_empty() {
+        if self.is_empty() {
             return None;
         }
 
         // Pop current track from history if there are previous tracks
         if self.history.len() > 1 {
             self.history.pop();
-            let prev_idx = self.history.last().copied()?;
-            self.current_index = Some(prev_idx);
-
-            if self.is_shuffled {
-                if let Some(pos) = self.shuffle_indices.iter().position(|&x| x == prev_idx) {
-                    self.shuffle_pos = pos;
+            let prev_item = self.history.last().cloned()?;
+            match prev_item {
+                QueueHistoryItem::Manual(track) => {
+                    self.current_manual_track = Some(*track);
+                    return self.current_manual_track.as_ref();
+                }
+                QueueHistoryItem::Context(prev_idx) => {
+                    self.current_manual_track = None;
+                    if prev_idx < self.tracks.len() {
+                        self.current_index = Some(prev_idx);
+                        if self.is_shuffled {
+                            if let Some(pos) =
+                                self.shuffle_indices.iter().position(|&x| x == prev_idx)
+                            {
+                                self.shuffle_pos = pos;
+                            }
+                        }
+                        return self.tracks.get(prev_idx);
+                    }
                 }
             }
+        }
 
-            return self.tracks.get(prev_idx);
+        self.current_manual_track = None;
+        if self.tracks.is_empty() {
+            return self.current_track();
         }
 
         // Fallback to sequential previous if history is empty
@@ -257,12 +413,13 @@ impl PlaybackQueue {
         self.tracks.get(prev_idx)
     }
 
-    /// Insert a track to be played immediately after the current track.
+    /// Insert a track into the priority manual queue to be played next.
     /// If the queue is empty, sets this track as the current track.
     pub fn insert_next(&mut self, track: Track) {
-        if self.tracks.is_empty() || self.current_index.is_none() {
+        if self.is_empty() {
             self.tracks.push(track);
             self.current_index = Some(0);
+            self.history.push(QueueHistoryItem::Context(0));
             if self.is_shuffled {
                 self.shuffle_indices = vec![0];
                 self.shuffle_pos = 0;
@@ -270,28 +427,7 @@ impl PlaybackQueue {
             return;
         }
 
-        let curr = self.current_index.unwrap();
-        let insert_idx = curr + 1;
-        self.tracks.insert(insert_idx, track);
-
-        // Adjust history indices if any historical items were after curr
-        for h in &mut self.history {
-            if *h >= insert_idx {
-                *h += 1;
-            }
-        }
-
-        // Adjust shuffle indices
-        if self.is_shuffled {
-            for idx in &mut self.shuffle_indices {
-                if *idx >= insert_idx {
-                    *idx += 1;
-                }
-            }
-            // Insert the new track right after current shuffle position
-            let next_shuffle_pos = (self.shuffle_pos + 1).min(self.shuffle_indices.len());
-            self.shuffle_indices.insert(next_shuffle_pos, insert_idx);
-        }
+        self.manual_queue.insert(0, track);
     }
 
     /// Loads tracks into the queue and starts sequential playback from the specified index.
@@ -301,11 +437,13 @@ impl PlaybackQueue {
         self.shuffle_indices.clear();
         self.shuffle_pos = 0;
         self.tracks = tracks;
+        self.manual_queue.clear();
+        self.current_manual_track = None;
         self.history.clear();
 
         if start_index < self.tracks.len() {
             self.current_index = Some(start_index);
-            self.history.push(start_index);
+            self.history.push(QueueHistoryItem::Context(start_index));
             self.tracks.get(start_index)
         } else {
             self.current_index = None;
@@ -316,6 +454,8 @@ impl PlaybackQueue {
     /// Loads tracks into the queue and starts shuffled playback.
     /// Enables shuffle mode, creates a random permutation, and starts on the first randomized track.
     pub fn play_shuffled(&mut self, tracks: Vec<Track>) -> Option<&Track> {
+        self.manual_queue.clear();
+        self.current_manual_track = None;
         if tracks.is_empty() {
             self.tracks.clear();
             self.current_index = None;
@@ -333,7 +473,7 @@ impl PlaybackQueue {
         let first_idx = self.shuffle_indices.first().copied().unwrap_or(0);
         self.current_index = Some(first_idx);
         self.shuffle_pos = 0;
-        self.history.push(first_idx);
+        self.history.push(QueueHistoryItem::Context(first_idx));
         self.tracks.get(first_idx)
     }
 
@@ -342,8 +482,9 @@ impl PlaybackQueue {
             return None;
         }
 
-        if self.history.last() != Some(&index) {
-            self.history.push(index);
+        self.current_manual_track = None;
+        if self.history.last() != Some(&QueueHistoryItem::Context(index)) {
+            self.history.push(QueueHistoryItem::Context(index));
         }
         self.current_index = Some(index);
 
@@ -356,6 +497,226 @@ impl PlaybackQueue {
         }
 
         self.tracks.get(index)
+    }
+
+    /// Jump directly to a track inside `manual_queue`, discarding any earlier manual items.
+    pub fn play_manual_at(&mut self, idx: usize) -> Option<&Track> {
+        if idx >= self.manual_queue.len() {
+            return None;
+        }
+        self.manual_queue.drain(0..idx);
+        let track = self.manual_queue.remove(0);
+        self.current_manual_track = Some(track.clone());
+        self.history.push(QueueHistoryItem::Manual(Box::new(track)));
+        self.current_manual_track.as_ref()
+    }
+
+    /// Jump directly to an upcoming track in the context queue (0-based within `context_upcoming()`).
+    pub fn play_context_upcoming(&mut self, upcoming_idx: usize) -> Option<&Track> {
+        let track_idx = self.resolve_context_upcoming_index(upcoming_idx)?;
+        self.play_index(track_idx)
+    }
+
+    pub fn remove_manual(&mut self, idx: usize) -> bool {
+        if idx < self.manual_queue.len() {
+            self.manual_queue.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove_context_upcoming(&mut self, upcoming_idx: usize) -> bool {
+        let Some(track_idx) = self.resolve_context_upcoming_index(upcoming_idx) else {
+            return false;
+        };
+
+        if self.is_shuffled && !self.shuffle_indices.is_empty() {
+            let start = if self.current_index.is_some() {
+                (self.shuffle_pos + 1).min(self.shuffle_indices.len())
+            } else {
+                0
+            };
+            let shuffle_slot = start + upcoming_idx;
+            if shuffle_slot < self.shuffle_indices.len() {
+                self.shuffle_indices.remove(shuffle_slot);
+            }
+            for idx in &mut self.shuffle_indices {
+                if *idx > track_idx {
+                    *idx -= 1;
+                }
+            }
+        }
+
+        self.tracks.remove(track_idx);
+        if let Some(curr) = self.current_index {
+            if curr > track_idx {
+                self.current_index = Some(curr - 1);
+            } else if curr == track_idx {
+                self.current_index = None;
+            }
+        }
+
+        self.history.retain_mut(|item| match item {
+            QueueHistoryItem::Context(h) => {
+                if *h == track_idx {
+                    false
+                } else {
+                    if *h > track_idx {
+                        *h -= 1;
+                    }
+                    true
+                }
+            }
+            QueueHistoryItem::Manual(_) => true,
+        });
+
+        true
+    }
+
+    pub fn move_manual(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.manual_queue.len() || to >= self.manual_queue.len() || from == to {
+            return false;
+        }
+        let item = self.manual_queue.remove(from);
+        self.manual_queue.insert(to, item);
+        true
+    }
+
+    pub fn move_context_upcoming(&mut self, from: usize, to: usize) -> bool {
+        let upcoming_len = self.context_upcoming().len();
+        if from >= upcoming_len || to >= upcoming_len || from == to {
+            return false;
+        }
+
+        if self.is_shuffled && !self.shuffle_indices.is_empty() {
+            let start = if self.current_index.is_some() {
+                (self.shuffle_pos + 1).min(self.shuffle_indices.len())
+            } else {
+                0
+            };
+            let from_slot = start + from;
+            let to_slot = start + to;
+            let moved = self.shuffle_indices.remove(from_slot);
+            self.shuffle_indices.insert(to_slot, moved);
+            return true;
+        }
+
+        let base = self.current_index.map(|c| c + 1).unwrap_or(0);
+        let from_idx = base + from;
+        let to_idx = base + to;
+        if from_idx >= self.tracks.len() || to_idx >= self.tracks.len() {
+            return false;
+        }
+
+        let moved = self.tracks.remove(from_idx);
+        self.tracks.insert(to_idx, moved);
+
+        for item in &mut self.history {
+            if let QueueHistoryItem::Context(h) = item {
+                if *h == from_idx {
+                    *h = to_idx;
+                } else if from_idx < to_idx && *h > from_idx && *h <= to_idx {
+                    *h -= 1;
+                } else if from_idx > to_idx && *h >= to_idx && *h < from_idx {
+                    *h += 1;
+                }
+            }
+        }
+
+        true
+    }
+
+    pub fn clear_manual(&mut self) {
+        self.manual_queue.clear();
+    }
+
+    /// Clear all upcoming tracks (`manual_queue` and remaining context tracks)
+    /// while preserving the currently playing track uninterrupted.
+    pub fn clear_upcoming(&mut self) {
+        self.manual_queue.clear();
+
+        if self.current_manual_track.is_some() {
+            self.tracks.clear();
+            self.current_index = None;
+            self.shuffle_indices.clear();
+            self.shuffle_pos = 0;
+            self.history
+                .retain(|item| matches!(item, QueueHistoryItem::Manual(_)));
+            return;
+        }
+
+        let Some(curr) = self.current_index else {
+            self.tracks.clear();
+            self.shuffle_indices.clear();
+            self.shuffle_pos = 0;
+            self.history.clear();
+            return;
+        };
+
+        if self.is_shuffled && !self.shuffle_indices.is_empty() {
+            self.shuffle_indices.truncate(self.shuffle_pos + 1);
+            let kept_indices: Vec<usize> = self.shuffle_indices.clone();
+            let mut new_tracks = Vec::with_capacity(kept_indices.len());
+            let mut old_to_new = std::collections::HashMap::with_capacity(kept_indices.len());
+
+            for &old_idx in &kept_indices {
+                if let Some(track) = self.tracks.get(old_idx).cloned() {
+                    if let std::collections::hash_map::Entry::Vacant(e) = old_to_new.entry(old_idx)
+                    {
+                        let new_idx = new_tracks.len();
+                        new_tracks.push(track);
+                        e.insert(new_idx);
+                    }
+                }
+            }
+
+            self.tracks = new_tracks;
+            self.shuffle_indices = kept_indices
+                .into_iter()
+                .filter_map(|old| old_to_new.get(&old).copied())
+                .collect();
+            self.current_index = old_to_new.get(&curr).copied();
+            self.history.retain_mut(|item| match item {
+                QueueHistoryItem::Context(h) => {
+                    if let Some(&new_idx) = old_to_new.get(h) {
+                        *h = new_idx;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                QueueHistoryItem::Manual(_) => true,
+            });
+        } else {
+            self.tracks.truncate(curr + 1);
+            self.history.retain(|item| match item {
+                QueueHistoryItem::Context(h) => *h <= curr,
+                QueueHistoryItem::Manual(_) => true,
+            });
+        }
+    }
+
+    fn resolve_context_upcoming_index(&self, upcoming_idx: usize) -> Option<usize> {
+        if self.tracks.is_empty() {
+            return None;
+        }
+
+        if self.is_shuffled && !self.shuffle_indices.is_empty() {
+            let start = if self.current_index.is_some() {
+                (self.shuffle_pos + 1).min(self.shuffle_indices.len())
+            } else {
+                0
+            };
+            self.shuffle_indices.get(start + upcoming_idx).copied()
+        } else {
+            let start = self
+                .current_index
+                .map(|c| (c + 1).min(self.tracks.len()))
+                .unwrap_or(0);
+            let idx = start + upcoming_idx;
+            (idx < self.tracks.len()).then_some(idx)
+        }
     }
 }
 
@@ -518,7 +879,7 @@ mod tests {
         queue.play_sequential(tracks, 1);
 
         assert_eq!(queue.history.len(), 1);
-        assert_eq!(queue.history[0], 1);
+        assert_eq!(queue.history[0], QueueHistoryItem::Context(1));
 
         // Playing same track does not push duplicate into history
         queue.play_index(1);
@@ -527,7 +888,10 @@ mod tests {
         // Playing a different track pushes it
         queue.play_index(2);
         assert_eq!(queue.history.len(), 2);
-        assert_eq!(queue.history, vec![1, 2]);
+        assert_eq!(
+            queue.history,
+            vec![QueueHistoryItem::Context(1), QueueHistoryItem::Context(2)]
+        );
 
         // Playing same track 2 again does not push duplicate
         queue.play_index(2);
@@ -595,5 +959,169 @@ mod tests {
 
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.current_track().unwrap().id, 777);
+    }
+
+    #[test]
+    fn test_manual_queue_priority_and_shuffle_immunity() {
+        let mut queue = PlaybackQueue::new();
+        queue.play_sequential(create_dummy_tracks(4), 0); // Playing 0; context upcoming: 1, 2, 3
+
+        let mut m1 = create_dummy_tracks(1).pop().unwrap();
+        m1.id = 100;
+        let mut m2 = create_dummy_tracks(1).pop().unwrap();
+        m2.id = 200;
+
+        queue.insert_next(m1);
+        queue.insert_next(m2); // Next in queue order: [200, 100]
+
+        // Toggle shuffle on and off: manual queue order must remain intact
+        queue.toggle_shuffle();
+        assert_eq!(
+            queue
+                .manual_upcoming()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![200, 100]
+        );
+        queue.toggle_shuffle();
+        assert_eq!(
+            queue
+                .manual_upcoming()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![200, 100]
+        );
+
+        assert_eq!(queue.advance_next(false).unwrap().id, 200);
+        assert_eq!(queue.advance_next(false).unwrap().id, 100);
+        assert_eq!(queue.advance_next(false).unwrap().id, 1);
+    }
+
+    #[test]
+    fn test_queue_move_and_remove_manual_and_context_sequential() {
+        let mut queue = PlaybackQueue::new();
+        queue.play_sequential(create_dummy_tracks(5), 0); // Current: 0; upcoming: 1, 2, 3, 4
+
+        let mut m1 = create_dummy_tracks(1).pop().unwrap();
+        m1.id = 101;
+        let mut m2 = create_dummy_tracks(1).pop().unwrap();
+        m2.id = 102;
+        queue.insert_next(m1);
+        queue.insert_next(m2); // manual: [102, 101]
+
+        assert!(queue.move_manual(0, 1));
+        assert_eq!(
+            queue
+                .manual_upcoming()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![101, 102]
+        );
+
+        // Move context upcoming index 2 (id 3) to front (index 0)
+        assert!(queue.move_context_upcoming(2, 0));
+        assert_eq!(
+            queue
+                .context_upcoming()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![3, 1, 2, 4]
+        );
+
+        // Remove manual item and context item
+        assert!(queue.remove_manual(0));
+        assert_eq!(queue.manual_upcoming()[0].id, 102);
+        assert!(queue.remove_context_upcoming(1)); // removes id 1
+        assert_eq!(
+            queue
+                .context_upcoming()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![3, 2, 4]
+        );
+
+        // Jump directly to context upcoming index 1 (id 2)
+        assert_eq!(queue.play_context_upcoming(1).unwrap().id, 2);
+        assert_eq!(queue.current_track().unwrap().id, 2);
+        assert_eq!(
+            queue
+                .context_upcoming()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![4]
+        );
+    }
+
+    #[test]
+    fn test_queue_move_and_remove_context_shuffled() {
+        let mut queue = PlaybackQueue::new();
+        queue.play_shuffled(create_dummy_tracks(6));
+        let current_id = queue.current_track().unwrap().id;
+        let initial_upcoming: Vec<u64> = queue.context_upcoming().iter().map(|t| t.id).collect();
+        assert_eq!(initial_upcoming.len(), 5);
+
+        // Move last upcoming to first
+        assert!(queue.move_context_upcoming(4, 0));
+        let after_move: Vec<u64> = queue.context_upcoming().iter().map(|t| t.id).collect();
+        assert_eq!(after_move[0], initial_upcoming[4]);
+        assert_eq!(queue.current_track().unwrap().id, current_id);
+
+        // Remove second upcoming
+        let removed_id = after_move[1];
+        assert!(queue.remove_context_upcoming(1));
+        let after_remove: Vec<u64> = queue.context_upcoming().iter().map(|t| t.id).collect();
+        assert!(!after_remove.contains(&removed_id));
+        assert_eq!(after_remove.len(), 4);
+        assert_eq!(queue.current_track().unwrap().id, current_id);
+        assert_eq!(queue.advance_next(false).unwrap().id, after_remove[0]);
+    }
+
+    #[test]
+    fn test_queue_clear_manual_and_clear_upcoming_preserves_current() {
+        let mut queue = PlaybackQueue::new();
+        queue.play_sequential(create_dummy_tracks(4), 1); // Playing 1, upcoming: 2, 3
+        let mut m1 = create_dummy_tracks(1).pop().unwrap();
+        m1.id = 99;
+        queue.insert_next(m1);
+
+        queue.clear_manual();
+        assert!(queue.manual_upcoming().is_empty());
+        assert_eq!(queue.current_track().unwrap().id, 1);
+        assert_eq!(queue.context_upcoming().len(), 2);
+
+        queue.insert_next(create_dummy_tracks(1).pop().unwrap());
+        queue.clear_upcoming();
+        assert_eq!(queue.total_upcoming_count(), 0);
+        assert_eq!(queue.current_track().unwrap().id, 1);
+        assert!(queue.advance_next(false).is_none());
+    }
+
+    #[test]
+    fn test_queue_sanitize_after_load_repairs_out_of_bounds_state() {
+        let mut queue = PlaybackQueue {
+            tracks: create_dummy_tracks(3),
+            current_index: Some(99),
+            manual_queue: Vec::new(),
+            current_manual_track: None,
+            context_label: Some("Broken".into()),
+            shuffle_indices: vec![0, 99, 1],
+            shuffle_pos: 50,
+            is_shuffled: true,
+            repeat_mode: RepeatMode::All,
+            history: vec![QueueHistoryItem::Context(1), QueueHistoryItem::Context(99)],
+        };
+
+        queue.sanitize_after_load();
+        assert_eq!(queue.current_index(), Some(0));
+        assert_eq!(queue.shuffle_indices.len(), 3);
+        assert!(queue.shuffle_pos < 3);
+        assert_eq!(queue.history.len(), 1);
+        assert_eq!(queue.current_track().unwrap().id, 0);
     }
 }

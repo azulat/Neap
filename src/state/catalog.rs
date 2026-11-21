@@ -513,6 +513,76 @@ pub enum ViewRoute {
     FolderDetail(Box<Folder>),
     Search,
     Settings(SettingsTab),
+    Queue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QueueDragState {
+    pub section: crate::state::QueueSection,
+    pub from_index: usize,
+    pub target_index: usize,
+    pub start_y: f32,
+    pub current_y: f32,
+    pub start_scroll_y: f32,
+    pub section_len: usize,
+}
+
+impl QueueDragState {
+    /// Minimum pixel overshoot past a card midpoint required to switch slots,
+    /// preventing jittery oscillation right on the boundary.
+    pub const SLOT_HYSTERESIS_PX: f32 = 6.0;
+
+    /// Continuous vertical displacement of the dragged card relative to its
+    /// original slot, clamped within the bounds of its section.
+    pub fn clamped_offset_y(&self, current_scroll_y: f32, stride: f32) -> f32 {
+        let raw = (self.current_y - self.start_y) + (current_scroll_y - self.start_scroll_y);
+        let min_y = -(self.from_index as f32) * stride;
+        let max_y = (self.section_len.saturating_sub(1 + self.from_index) as f32) * stride;
+        raw.clamp(min_y, max_y)
+    }
+
+    /// Recomputes `target_index` from the current pointer/scroll state using
+    /// midpoint hysteresis so neighboring cards swap crisply without flicker.
+    pub fn recompute_target_index(&mut self, current_scroll_y: f32, stride: f32) {
+        if self.section_len <= 1 || stride <= 0.0 {
+            self.target_index = self.from_index;
+            return;
+        }
+        let offset = self.clamped_offset_y(current_scroll_y, stride);
+        let max_idx = self.section_len - 1;
+        let mut target = self.target_index.min(max_idx);
+
+        while target < max_idx {
+            let threshold = ((target as f32 - self.from_index as f32) + 0.5) * stride
+                + Self::SLOT_HYSTERESIS_PX;
+            if offset >= threshold {
+                target += 1;
+            } else {
+                break;
+            }
+        }
+        while target > 0 {
+            let threshold = ((target as f32 - self.from_index as f32) - 0.5) * stride
+                - Self::SLOT_HYSTERESIS_PX;
+            if offset <= threshold {
+                target -= 1;
+            } else {
+                break;
+            }
+        }
+        self.target_index = target;
+    }
+}
+
+/// One-shot residual offset consumed by `QueueDragList` after drop/cancel so
+/// the released card glides smoothly into its final slot without deferring queue mutation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QueueDragSettle {
+    pub generation: u64,
+    pub section: crate::state::QueueSection,
+    pub landed_index: usize,
+    pub initial_offset_y: f32,
+    pub reset_sibling_offsets: bool,
 }
 
 impl Default for ViewRoute {
@@ -893,6 +963,14 @@ pub struct CatalogState {
     pub window_width: f32,
     pub error_message: Option<String>,
     pub history: NavigationHistory,
+    pub is_queue_open: bool,
+    pub queue_scroll_y: f32,
+    pub queue_max_scroll_y: f32,
+    pub queue_viewport_height: f32,
+    pub queue_drag: Option<QueueDragState>,
+    pub queue_drag_settle: Option<QueueDragSettle>,
+    pub queue_drag_settle_gen: u64,
+    pub queue_visible_album_ids: HashSet<u64>,
     pub search: SearchState,
     pub search_debounce_gen: u64,
     // Bounded on-demand hover preview caches for track tables
@@ -1020,6 +1098,14 @@ impl Default for CatalogState {
             window_width: 1280.0,
             error_message: None,
             history: NavigationHistory::new(),
+            is_queue_open: false,
+            queue_scroll_y: 0.0,
+            queue_max_scroll_y: 0.0,
+            queue_viewport_height: 800.0,
+            queue_drag: None,
+            queue_drag_settle: None,
+            queue_drag_settle_gen: 0,
+            queue_visible_album_ids: HashSet::new(),
             track_context_menu: None,
             settings_tab: SettingsTab::default(),
             search: SearchState::default(),
@@ -2171,6 +2257,9 @@ impl CatalogState {
         if self.current_tab == NavTab::Search && self.search.visible_album_ids.contains(&album_id) {
             return true;
         }
+        if self.is_queue_open && self.queue_visible_album_ids.contains(&album_id) {
+            return true;
+        }
         false
     }
 
@@ -2189,7 +2278,44 @@ impl CatalogState {
             if self.current_tab == NavTab::Search {
                 lock.extend(&self.search.visible_album_ids);
             }
+            if self.is_queue_open {
+                lock.extend(&self.queue_visible_album_ids);
+            }
         }
+    }
+
+    pub fn close_queue(&mut self) {
+        self.is_queue_open = false;
+        self.queue_drag = None;
+        self.queue_drag_settle = None;
+    }
+
+    /// Synchronize album cover cache for tracks currently visible in the Queue view.
+    pub fn sync_visible_queue_covers(&mut self, tracks: &[&Track]) -> Vec<(u64, String)> {
+        self.queue_visible_album_ids.clear();
+        let mut missing = Vec::new();
+        let mut seen = HashSet::new();
+
+        for track in tracks {
+            if let Some(ref album) = track.album {
+                self.queue_visible_album_ids.insert(album.id);
+                if !seen.insert(album.id) {
+                    continue;
+                }
+                if !self.album_covers.contains_key(&album.id)
+                    && !self.in_flight_covers.contains(&album.id)
+                    && !self.failed_album_covers.contains(&album.id)
+                {
+                    if let Some(url) = album.cover_url(160) {
+                        self.in_flight_covers.insert(album.id);
+                        missing.push((album.id, url));
+                    }
+                }
+            }
+        }
+
+        self.update_shared_needed_album_ids();
+        missing
     }
 
     pub fn select_album(&mut self, album: Album) {
@@ -3956,6 +4082,26 @@ mod tests {
     }
 
     #[test]
+    fn test_navigation_history_queue_route() {
+        let mut history = NavigationHistory::new();
+        assert_eq!(
+            history.current(),
+            &ViewRoute::Collection(CollectionTab::Tracks)
+        );
+
+        history.navigate_to(ViewRoute::Queue);
+        assert_eq!(history.current(), &ViewRoute::Queue);
+        assert!(history.can_go_back());
+
+        assert_eq!(
+            history.go_back(),
+            Some(&ViewRoute::Collection(CollectionTab::Tracks))
+        );
+        assert!(history.can_go_forward());
+        assert_eq!(history.go_forward(), Some(&ViewRoute::Queue));
+    }
+
+    #[test]
     fn test_select_artist_and_album_mutual_exclusivity() {
         let mut state = CatalogState::new();
 
@@ -5629,5 +5775,58 @@ mod tests {
         assert_eq!(alb.len(), 1);
         assert_eq!(alb[0].0, 600);
         assert!(state.is_album_cover_needed(600));
+    }
+
+    #[test]
+    fn test_queue_drag_clamped_offset_respects_section_bounds() {
+        let drag = QueueDragState {
+            section: crate::state::QueueSection::Manual,
+            from_index: 1,
+            target_index: 1,
+            start_y: 200.0,
+            current_y: 200.0,
+            start_scroll_y: 0.0,
+            section_len: 4,
+        };
+        let stride = 64.0;
+        let mut moved_up = drag;
+        moved_up.current_y = 0.0; // -200px, max upward for index 1 is -64px
+        assert_eq!(moved_up.clamped_offset_y(0.0, stride), -64.0);
+
+        let mut moved_down = drag;
+        moved_down.current_y = 600.0; // +400px, max downward for index 1 in len 4 is +128px
+        assert_eq!(moved_down.clamped_offset_y(0.0, stride), 128.0);
+    }
+
+    #[test]
+    fn test_queue_drag_target_index_hysteresis_prevents_boundary_oscillation() {
+        let mut drag = QueueDragState {
+            section: crate::state::QueueSection::Context,
+            from_index: 2,
+            target_index: 2,
+            start_y: 300.0,
+            current_y: 300.0,
+            start_scroll_y: 0.0,
+            section_len: 6,
+        };
+        let stride = 64.0;
+        // Midpoint is 32px; +6px hysteresis requires >= 38px to advance to slot 3.
+        drag.current_y = 335.0;
+        drag.recompute_target_index(0.0, stride);
+        assert_eq!(drag.target_index, 2);
+
+        drag.current_y = 339.0;
+        drag.recompute_target_index(0.0, stride);
+        assert_eq!(drag.target_index, 3);
+
+        // Moving back slightly to 335px (offset +35px, above 32 - 6 = 26px) keeps slot 3.
+        drag.current_y = 335.0;
+        drag.recompute_target_index(0.0, stride);
+        assert_eq!(drag.target_index, 3);
+
+        // Crossing 26px downward returns cleanly to slot 2.
+        drag.current_y = 325.0;
+        drag.recompute_target_index(0.0, stride);
+        assert_eq!(drag.target_index, 2);
     }
 }

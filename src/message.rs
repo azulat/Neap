@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::state::{
-    AlbumSortColumn, CollectionTab, DiscographyFilter, NavTab, PlaylistSortColumn, SearchTab,
-    SettingsTab, TrackSortColumn,
+    AlbumSortColumn, CollectionTab, DiscographyFilter, NavTab, PlaylistSortColumn, QueueSection,
+    SearchTab, SettingsTab, TrackSortColumn,
 };
 
 pub type SearchIndexPayload = (Vec<CompactTrack>, Vec<CompactAlbum>, Vec<CompactArtist>);
@@ -322,4 +322,28 @@ pub enum Message {
 
     // Audio Engine Events
     AudioEventReceived(AudioEvent),
+
+    // Playback Queue View & Reordering
+    ToggleQueueView,
+    QueueScrolled(iced::widget::scrollable::Viewport),
+    QueuePlayItem {
+        section: QueueSection,
+        index: usize,
+    },
+    QueueRemoveItem {
+        section: QueueSection,
+        index: usize,
+    },
+    QueueClearManual,
+    QueueClearUpcoming,
+    QueueDragStart {
+        section: QueueSection,
+        index: usize,
+        start_y: f32,
+        current_y: f32,
+    },
+    QueueDragMoved(f32),
+    QueueDragAutoScroll(f32),
+    QueueDragEnd,
+    QueueDragCancel,
 }

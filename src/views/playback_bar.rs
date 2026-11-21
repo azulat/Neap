@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::icons;
 use crate::message::Message;
 use crate::pointer::with_pointer;
-use crate::state::{PlaybackState, RepeatMode};
+use crate::state::{PlaybackState, RepeatMode, SettingsTab};
 use crate::theme;
 use crate::views::context_menu::playback_menu_button_area;
 
@@ -20,6 +20,7 @@ pub fn view_playback_bar<'a>(
     playback: &'a PlaybackState,
     is_current_liked: bool,
     is_menu_open: bool,
+    is_queue_open: bool,
 ) -> Element<'a, Message> {
     let (total_sec, current_sec, title, artist) = if let Some(track) = playback.current_track() {
         (
@@ -369,10 +370,33 @@ pub fn view_playback_bar<'a>(
             .unwrap_or(TidalQualityTier::High)
     };
 
-    let quality_button = button(text(effective_tier.label()).size(10).font(theme::FONT_MONO))
-        .padding([3, 8])
-        .on_press(Message::ToggleQuality)
-        .style(theme::quality_tier_button(effective_tier));
+    let queue_icon_color = if is_queue_open {
+        theme::COLOR_ACCENT_TEAL
+    } else {
+        theme::COLOR_TEXT_MUTED
+    };
+
+    let queue_button = with_pointer(
+        button(
+            container(icons::icon(icons::ICON_QUEUE, 14.0, queue_icon_color))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+        .width(Length::Fixed(24.0))
+        .height(Length::Fixed(24.0))
+        .padding(0)
+        .on_press(Message::ToggleQueueView)
+        .style(theme::ghost_button),
+    );
+
+    let quality_button = with_pointer(
+        button(text(effective_tier.label()).size(10).font(theme::FONT_MONO))
+            .padding([3, 8])
+            .on_press(Message::SelectSettingsTab(SettingsTab::Streaming))
+            .style(theme::quality_tier_button(effective_tier)),
+    );
 
     let volume_slider_style = if playback.is_muted {
         theme::technical_slider_muted
@@ -382,9 +406,9 @@ pub fn view_playback_bar<'a>(
 
     let volume_slider = with_pointer(
         slider(0.0..=1.0, playback.volume, Message::SetVolume)
-            .step(0.02_f32)
+            .step(0.01_f32)
             .style(volume_slider_style)
-            .width(Length::Fixed(90.0)),
+            .width(Length::Fixed(106.0)),
     );
 
     let (volume_icon_svg, volume_icon_color) = if playback.is_muted {
@@ -430,9 +454,14 @@ pub fn view_playback_bar<'a>(
         .spacing(6)
         .align_y(Alignment::Center);
 
-    let right_section = row![quality_button, horizontal_space().width(4), volume_group]
-        .spacing(6)
-        .align_y(Alignment::Center);
+    let right_section = row![
+        queue_button,
+        quality_button,
+        horizontal_space().width(4),
+        volume_group
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
 
     let left_container = container(left_section)
         .width(Length::FillPortion(3))
@@ -440,12 +469,12 @@ pub fn view_playback_bar<'a>(
         .align_y(Alignment::Center);
 
     let center_container = container(center_section)
-        .width(Length::FillPortion(4))
+        .width(Length::FillPortion(5))
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
 
     let right_container = container(right_section)
-        .width(Length::FillPortion(3))
+        .width(Length::FillPortion(4))
         .align_x(Alignment::End)
         .align_y(Alignment::Center);
 

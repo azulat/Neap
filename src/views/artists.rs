@@ -241,59 +241,6 @@ pub fn view_artist_grid<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
         .into()
 }
 
-fn discography_tab_item<'a>(
-    filter: DiscographyFilter,
-    current_filter: DiscographyFilter,
-    count: usize,
-) -> Element<'a, Message> {
-    let is_enabled = count > 0;
-    let is_active = is_enabled && filter == current_filter;
-
-    let label_text = text(filter.label()).size(12).font(theme::FONT_MONO);
-
-    let count_color = if is_enabled {
-        theme::COLOR_TEXT_MUTED
-    } else {
-        theme::COLOR_TEXT_DISABLED
-    };
-
-    let count_text = text(format!("[{count}]"))
-        .size(11)
-        .font(theme::FONT_MONO)
-        .color(count_color);
-
-    let tab_label_row = row![label_text, count_text]
-        .spacing(6)
-        .align_y(Alignment::Center);
-
-    let underline = container(horizontal_space())
-        .height(Length::Fixed(2.0))
-        .width(Length::Fill)
-        .style(theme::collection_tab_underline(is_active));
-
-    let tab_col = column![
-        tab_label_row,
-        vertical_space().height(Length::Fixed(8.0)),
-        underline,
-    ]
-    .align_x(Alignment::Center);
-
-    let tab_btn = button(tab_col)
-        .padding(Padding {
-            top: 4.0,
-            right: 0.0,
-            bottom: 0.0,
-            left: 0.0,
-        })
-        .style(theme::collection_tab_button(is_active, is_enabled));
-
-    if is_enabled {
-        with_pointer(tab_btn.on_press(Message::SelectDiscographyFilter(filter)))
-    } else {
-        tab_btn.into()
-    }
-}
-
 pub fn view_artist_detail<'a>(
     catalog: &'a CatalogState,
     artist: &'a Artist,
@@ -601,24 +548,25 @@ pub fn view_artist_detail<'a>(
             .font(theme::FONT_MONO)
             .color(theme::COLOR_TEXT_PRIMARY);
 
-        let mut discography_tabs_row = row![].spacing(20).align_y(Alignment::End);
-        for filter in DiscographyFilter::ALL {
-            let count = catalog.artist_discography_count(filter);
-            discography_tabs_row = discography_tabs_row.push(discography_tab_item(
-                filter,
-                catalog.artist_discography_filter,
-                count,
-            ));
-        }
+        let available_width =
+            (catalog.window_width - 220.0 - 48.0 - theme::SCROLLBAR_GUTTER).max(0.0);
+        let discography_items = DiscographyFilter::ALL
+            .into_iter()
+            .map(|filter| {
+                let count = catalog.artist_discography_count(filter);
+                let is_enabled = count > 0;
+                crate::views::tab_nav::TabNavItem {
+                    label: filter.label(),
+                    count: Some(count as u64),
+                    is_active: is_enabled && filter == catalog.artist_discography_filter,
+                    is_enabled,
+                    on_press: is_enabled.then_some(Message::SelectDiscographyFilter(filter)),
+                }
+            })
+            .collect();
 
-        let discography_baseline = container(horizontal_space())
-            .height(Length::Fixed(1.0))
-            .width(Length::Fill)
-            .style(theme::horizontal_divider);
-
-        let discography_nav = column![discography_tabs_row, discography_baseline]
-            .spacing(0)
-            .width(Length::Fill);
+        let discography_nav =
+            crate::views::tab_nav::view_tab_nav(discography_items, available_width, 20.0);
 
         let mut discography_col = column![discography_header, discography_nav].spacing(14);
 

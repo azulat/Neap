@@ -23,10 +23,13 @@ struct BufferInner {
 
     total_len: Option<u64>,
     seek_request: Option<u64>,
+    in_flight_seek: Option<u64>,
+    range_supported: bool,
     is_finished: bool,
     is_aborted: bool,
     error: Option<String>,
     active_writers: usize,
+    active_readers: usize,
     reader_pos: u64,
 }
 
@@ -54,8 +57,10 @@ impl Drop for StreamBufferWriter {
         let (lock, cvar) = &*self.inner;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.active_writers = guard.active_writers.saturating_sub(1);
-        if guard.active_writers == 0 && !guard.is_finished {
-            guard.is_finished = true;
+        if guard.active_writers == 0 {
+            if !guard.is_finished {
+                guard.is_finished = true;
+            }
             cvar.notify_all();
         }
     }
@@ -96,7 +101,7 @@ impl StreamBufferWriter {
             guard.is_finished = true;
         }
         cvar.notify_all();
-        self.seek_notify.notify_waiters();
+        self.seek_notify.notify_one();
     }
 
     pub fn fail(&self, err: String) {
@@ -105,9 +110,10 @@ impl StreamBufferWriter {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.error = Some(err);
             guard.is_finished = true;
+            guard.in_flight_seek = None;
         }
         cvar.notify_all();
-        self.seek_notify.notify_waiters();
+        self.seek_notify.notify_one();
     }
 
     pub fn current_len(&self) -> usize {
@@ -154,17 +160,58 @@ impl StreamBufferWriter {
             .clone()
     }
 
-    /// Retrieve and clear any pending range seek request from the reader.
+    /// Retrieve and clear any pending range seek request from the reader,
+    /// recording it as in-flight until the response arrives.
     pub fn take_seek_request(&self) -> Option<u64> {
         let (lock, _) = &*self.inner;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.seek_request.take()
+        let req = guard.seek_request.take();
+        if req.is_some() {
+            guard.in_flight_seek = req;
+        }
+        req
     }
 
     pub fn has_seek_request(&self) -> bool {
         let (lock, _) = &*self.inner;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.seek_request.is_some()
+    }
+
+    /// Return `true` while at least one [`StreamReader`] is still alive.
+    pub fn has_active_readers(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_readers
+            > 0
+    }
+
+    /// Return `true` when the entire file from byte 0 to EOF has finished downloading
+    /// with no pending seek requests.
+    pub fn has_complete_file(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_finished && guard.window_offset == 0 && guard.seek_request.is_none()
+    }
+
+    /// Disable subsequent HTTP Range requests when the server ignores `Range` headers.
+    pub fn mark_range_unsupported(&self) {
+        let (lock, cvar) = &*self.inner;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.range_supported = false;
+            guard.seek_request = None;
+            guard.in_flight_seek = None;
+        }
+        cvar.notify_all();
+    }
+
+    /// Clear any in-flight seek marker after a Range request concludes without resetting the window.
+    pub fn clear_in_flight_seek(&self) {
+        let (lock, _) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.in_flight_seek = None;
     }
 
     /// Reposition the active sliding window to a new byte offset (e.g. after an HTTP Range response).
@@ -174,7 +221,10 @@ impl StreamBufferWriter {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.window_offset = offset;
             guard.window.clear();
-            guard.seek_request = None;
+            guard.in_flight_seek = None;
+            if guard.seek_request == Some(offset) {
+                guard.seek_request = None;
+            }
             guard.is_finished = false;
         }
         cvar.notify_all();
@@ -208,10 +258,13 @@ impl StreamReader {
                 keep_behind_bytes,
                 total_len,
                 seek_request: None,
+                in_flight_seek: None,
+                range_supported: true,
                 is_finished: false,
                 is_aborted: false,
                 error: None,
                 active_writers: 1,
+                active_readers: 1,
                 reader_pos: 0,
             }),
             Condvar::new(),
@@ -232,10 +285,29 @@ impl StreamReader {
     }
 
     pub fn clone_stream(&self) -> Self {
+        let (lock, _) = &*self.inner;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_readers += 1;
+        }
         Self {
             inner: self.inner.clone(),
             seek_notify: self.seek_notify.clone(),
             position: 0,
+        }
+    }
+}
+
+impl Drop for StreamReader {
+    fn drop(&mut self) {
+        let (lock, _) = &*self.inner;
+        let should_notify = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_readers = guard.active_readers.saturating_sub(1);
+            guard.active_readers == 0
+        };
+        if should_notify {
+            self.seek_notify.notify_one();
         }
     }
 }
@@ -255,6 +327,10 @@ impl Read for StreamReader {
             }
 
             let pos = self.position;
+
+            if guard.total_len.is_some_and(|total| pos >= total) {
+                return Ok(0);
+            }
 
             // 1. Can we satisfy from pinned header?
             if (pos as usize) < guard.header.len() {
@@ -307,11 +383,15 @@ impl Read for StreamReader {
                 if let Some(ref err) = guard.error {
                     return Err(std::io::Error::other(err.clone()));
                 }
-                // If pos was drained behind window_offset, request range seek backwards
-                if pos < guard.window_offset {
-                    if guard.seek_request.is_none() {
+                // If pos was drained or skipped behind window_offset, request range seek backwards
+                // as long as a writer is still alive to serve it.
+                if pos < guard.window_offset && guard.active_writers > 0 {
+                    if guard.range_supported
+                        && guard.seek_request.is_none()
+                        && guard.in_flight_seek != Some(pos)
+                    {
                         guard.seek_request = Some(pos);
-                        self.seek_notify.notify_waiters();
+                        self.seek_notify.notify_one();
                         cvar.notify_all();
                     }
                     let (new_guard, _) = cvar
@@ -329,9 +409,13 @@ impl Read for StreamReader {
             let is_nearby_forward =
                 self.position >= window_end && self.position < window_end + 256 * 1024;
 
-            if !is_nearby_forward && guard.seek_request.is_none() {
+            if !is_nearby_forward
+                && guard.range_supported
+                && guard.seek_request.is_none()
+                && guard.in_flight_seek != Some(self.position)
+            {
                 guard.seek_request = Some(self.position);
-                self.seek_notify.notify_waiters();
+                self.seek_notify.notify_one();
                 cvar.notify_all();
             }
 
@@ -372,13 +456,17 @@ impl Seek for StreamReader {
         let window_end = guard.window_offset + guard.window.len() as u64;
         let in_header = (self.position as usize) < guard.header.len();
         let in_window = self.position >= guard.window_offset && self.position < window_end;
+        let at_or_past_eof = guard.total_len.is_some_and(|total| self.position >= total);
 
-        if !in_header
+        if !at_or_past_eof
+            && !in_header
             && !in_window
+            && guard.range_supported
             && (self.position < guard.window_offset || self.position >= window_end + 256 * 1024)
+            && guard.in_flight_seek != Some(self.position)
         {
             guard.seek_request = Some(self.position);
-            self.seek_notify.notify_waiters();
+            self.seek_notify.notify_one();
             cvar.notify_all();
         }
 
@@ -532,5 +620,123 @@ mod tests {
         let n2 = reader.read(&mut buf).unwrap();
         assert_eq!(n2, 4);
         assert_eq!(buf, [0xAAu8; 4]);
+    }
+
+    #[test]
+    fn test_stream_buffer_mp4_eof_probe_then_backward_seek() {
+        // Simulates IsoMp4Reader::try_new scanning to EOF - 64 KB, finishing that suffix,
+        // then seeking back into the middle of mdat (e.g. 2 MB) on Low (AAC/MP4) quality.
+        let total_len = 5_000_000u64;
+        let eof_probe_offset = total_len - 64 * 1024;
+        let mid_seek_offset = 2_000_000u64;
+        let (writer, mut reader) = StreamReader::new(Some(total_len), 512 * 1024);
+
+        // Initial 256 KB pre-buffer (Low quality threshold)
+        writer.append(&vec![0x11u8; 256 * 1024]);
+
+        // IsoMp4Reader seeks to EOF - 64 KB while scanning top-level atoms
+        reader.seek(SeekFrom::Start(eof_probe_offset)).unwrap();
+        assert_eq!(writer.take_seek_request(), Some(eof_probe_offset));
+
+        // Downloader resets window to EOF - 64 KB, appends remaining 64 KB, and hits EOF (finish)
+        writer.reset_window(eof_probe_offset);
+        writer.append(&vec![0x22u8; 64 * 1024]);
+        writer.finish();
+        assert!(!writer.has_complete_file());
+
+        // Downloader should stay alive and fulfill backward seek into mdat
+        let writer_bg = writer.clone();
+        let dl = std::thread::spawn(move || {
+            for _ in 0..50 {
+                if let Some(target) = writer_bg.take_seek_request() {
+                    writer_bg.reset_window(target);
+                    writer_bg.append(&vec![0x33u8; 4096]);
+                    writer_bg.finish();
+                    return target;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("backward seek request was never emitted or observed");
+        });
+
+        reader.seek(SeekFrom::Start(mid_seek_offset)).unwrap();
+        let mut buf = [0u8; 16];
+        let n = reader.read(&mut buf).unwrap();
+        assert_eq!(n, 16);
+        assert_eq!(buf, [0x33u8; 16]);
+        assert_eq!(dl.join().unwrap(), mid_seek_offset);
+    }
+
+    #[test]
+    fn test_stream_buffer_read_at_eof_returns_zero_without_range_seek() {
+        let total_len = 1_000_000u64;
+        let (writer, mut reader) = StreamReader::new(Some(total_len), 512 * 1024);
+        writer.append(&vec![0x55u8; 256 * 1024]);
+
+        reader.seek(SeekFrom::Start(total_len)).unwrap();
+        assert!(!writer.has_seek_request());
+
+        let mut buf = [0u8; 8];
+        let n = reader.read(&mut buf).unwrap();
+        assert_eq!(n, 0);
+        assert!(!writer.has_seek_request());
+    }
+
+    #[test]
+    fn test_stream_buffer_range_unsupported_falls_back_to_progressive() {
+        let total_len = 2_000_000u64;
+        let target_offset = 1_000_000u64;
+        let (writer, mut reader) = StreamReader::new(Some(total_len), 512 * 1024);
+        writer.append(&vec![0x10u8; 1024]);
+
+        reader.seek(SeekFrom::Start(target_offset)).unwrap();
+        assert_eq!(writer.take_seek_request(), Some(target_offset));
+
+        // Server responded 200 OK instead of 206 Partial Content
+        writer.mark_range_unsupported();
+        writer.reset_window(0);
+        assert!(!writer.has_seek_request());
+
+        let writer_bg = writer.clone();
+        let dl = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            writer_bg.append(&vec![0x7Au8; 1_001_000]);
+            writer_bg.finish();
+        });
+
+        let mut buf = [0u8; 8];
+        let n = reader.read(&mut buf).unwrap();
+        assert_eq!(n, 8);
+        assert_eq!(buf, [0x7Au8; 8]);
+        assert!(!writer.has_seek_request());
+        dl.join().unwrap();
+    }
+
+    #[test]
+    fn test_stream_buffer_reader_drop_and_writer_drop_unblocks_backward_seek() {
+        let total_len = 5_000_000u64;
+        let (writer, mut reader) = StreamReader::new(Some(total_len), 512 * 1024);
+        assert!(writer.has_active_readers());
+
+        // Move window forward and mark finished, then drop all writers
+        writer.reset_window(4_000_000);
+        writer.append(&vec![0x99u8; 1024]);
+        writer.finish();
+        drop(writer);
+
+        // Seeking behind window_offset when no writers remain must return Ok(0) immediately
+        reader.seek(SeekFrom::Start(1_000_000)).unwrap();
+        let mut buf = [0u8; 8];
+        let n = reader.read(&mut buf).unwrap();
+        assert_eq!(n, 0);
+
+        // Also verify active_readers tracking across clone & drop
+        let (writer2, reader2) = StreamReader::new(Some(1000), 512 * 1024);
+        let cloned = reader2.clone_stream();
+        assert!(writer2.has_active_readers());
+        drop(reader2);
+        assert!(writer2.has_active_readers());
+        drop(cloned);
+        assert!(!writer2.has_active_readers());
     }
 }

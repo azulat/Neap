@@ -6,7 +6,7 @@
 
 use iced::border::Border;
 use iced::widget::{button, container, scrollable, slider, text_input};
-use iced::{Background, Color, Font};
+use iced::{Background, Color, Font, Shadow, Vector};
 
 pub const FONT_MONO: Font = Font::with_name("WenQuanYi Micro Hei Mono");
 
@@ -795,6 +795,109 @@ pub fn artist_card_button(theme: &iced::Theme, status: button::Status) -> button
     album_card_button(theme, status)
 }
 
+/// Highlighted container style for the currently playing card in Queue view.
+pub fn queue_now_playing_card(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(COLOR_BADGE_BG)),
+        border: Border {
+            color: COLOR_ACCENT_TEAL,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Container style for upcoming queue cards (distinct border for priority manual queue vs context).
+pub fn queue_card_container(
+    is_manual: bool,
+    is_dragging: bool,
+) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_theme| {
+        let (background, border_color, shadow) = if is_dragging {
+            (
+                COLOR_SURFACE_ACTIVE,
+                COLOR_ACCENT_TEAL,
+                Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.65),
+                    offset: Vector::new(0.0, 6.0),
+                    blur_radius: 14.0,
+                },
+            )
+        } else if is_manual {
+            (COLOR_SURFACE_CARD, COLOR_BORDER_MEDIUM, Shadow::default())
+        } else {
+            (COLOR_SURFACE_CARD, COLOR_BORDER_SUBTLE, Shadow::default())
+        };
+
+        container::Style {
+            background: Some(Background::Color(background)),
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            shadow,
+            ..Default::default()
+        }
+    }
+}
+
+/// Borderless, background-free button style for inline queue card icon actions
+/// (heart, remove); visual hover feedback is provided cleanly via `icons::icon_hoverable`.
+pub fn queue_icon_button(_theme: &iced::Theme, _status: button::Status) -> button::Style {
+    button::Style {
+        background: None,
+        text_color: COLOR_TEXT_MUTED,
+        border: Border::default(),
+        ..Default::default()
+    }
+}
+
+/// Solid 2px Studio Teal drop target indicator shown during queue drag-and-drop.
+pub fn queue_drop_indicator(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(COLOR_ACCENT_TEAL)),
+        ..Default::default()
+    }
+}
+
+/// Compact secondary button style for "Clear" / "Clear queue" actions.
+pub fn queue_clear_button(_theme: &iced::Theme, status: button::Status) -> button::Style {
+    match status {
+        button::Status::Hovered => button::Style {
+            background: Some(Background::Color(COLOR_SURFACE_HOVER)),
+            text_color: COLOR_TEXT_PRIMARY,
+            border: Border {
+                color: COLOR_ACCENT_TEAL,
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        },
+        button::Status::Pressed => button::Style {
+            background: Some(Background::Color(COLOR_SURFACE_PRESSED)),
+            text_color: COLOR_ACCENT_TEAL,
+            border: Border {
+                color: COLOR_ACCENT_TEAL,
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        },
+        _ => button::Style {
+            background: Some(Background::Color(COLOR_SURFACE_PANEL)),
+            text_color: COLOR_TEXT_SECONDARY,
+            border: Border {
+                color: COLOR_BORDER_MEDIUM,
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        },
+    }
+}
+
 /// Navigation control button style (< and > history buttons).
 pub fn nav_control_button(
     is_enabled: bool,
@@ -926,6 +1029,22 @@ pub fn slick_scrollable_direction() -> scrollable::Direction {
             .margin(2.0)
             .spacing(12.0),
     )
+}
+
+/// Returns a minimal 2px horizontal scrollbar configuration for tab bars.
+///
+/// When `embedded_spacing` is true, reserves 2px below the tab row so the
+/// scrollbar rail clears the active tab underline; when false, no rail space is
+/// reserved and the scrollbar remains invisible unless content overflows.
+pub fn tab_nav_scrollable_direction(embedded_spacing: bool) -> scrollable::Direction {
+    let mut scrollbar = scrollable::Scrollbar::new()
+        .width(2.0)
+        .scroller_width(2.0)
+        .margin(0.0);
+    if embedded_spacing {
+        scrollbar = scrollbar.spacing(2.0);
+    }
+    scrollable::Direction::Horizontal(scrollbar)
 }
 
 /// Technical Brutalism scrollbar styling.

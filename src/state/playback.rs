@@ -54,11 +54,11 @@ impl PlaybackState {
     }
 
     pub fn set_volume(&mut self, vol: f32) {
-        let stepped = (vol * 50.0).round() / 50.0;
+        let stepped = (vol * 100.0).round() / 100.0;
         self.volume = stepped.clamp(0.0, 1.0);
     }
 
-    /// Return the volume rounded as an integer percentage (0..=100) in steps of 2%.
+    /// Return the volume rounded as an integer percentage (0..=100) in steps of 1%.
     pub fn volume_percent(&self) -> u32 {
         (self.volume * 100.0).round() as u32
     }
@@ -127,34 +127,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_volume_sensitivity_2_percent_stepping() {
+    fn test_volume_sensitivity_1_percent_stepping() {
         let mut playback = PlaybackState::new();
 
         // Default volume is 1.0 (100%)
         assert_eq!(playback.volume, 1.0);
         assert_eq!(playback.volume_percent(), 100);
 
-        // Step by 2% increments
+        // Step by 1% increments
+        playback.set_volume(0.99);
+        assert!((playback.volume - 0.99).abs() < 1e-5);
+        assert_eq!(playback.volume_percent(), 99);
+
         playback.set_volume(0.98);
         assert!((playback.volume - 0.98).abs() < 1e-5);
         assert_eq!(playback.volume_percent(), 98);
-
-        playback.set_volume(0.96);
-        assert!((playback.volume - 0.96).abs() < 1e-5);
-        assert_eq!(playback.volume_percent(), 96);
 
         playback.set_volume(0.50);
         assert!((playback.volume - 0.50).abs() < 1e-5);
         assert_eq!(playback.volume_percent(), 50);
 
-        // Fractional float rounding to nearest 2% (multiples of 0.02)
-        playback.set_volume(0.508);
+        // Fractional float rounding to nearest 1% (multiples of 0.01)
+        playback.set_volume(0.504);
         assert!((playback.volume - 0.50).abs() < 1e-5);
         assert_eq!(playback.volume_percent(), 50);
 
-        playback.set_volume(0.518);
-        assert!((playback.volume - 0.52).abs() < 1e-5);
-        assert_eq!(playback.volume_percent(), 52);
+        playback.set_volume(0.506);
+        assert!((playback.volume - 0.51).abs() < 1e-5);
+        assert_eq!(playback.volume_percent(), 51);
 
         // Boundary clamping
         playback.set_volume(1.05);

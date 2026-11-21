@@ -104,62 +104,19 @@ fn view_search_bar<'a>(query: &'a str) -> Element<'a, Message> {
 
 /// Render category filter navigation bar below the search input.
 fn view_search_nav<'a>(catalog: &'a CatalogState) -> Element<'a, Message> {
-    let mut tabs_row = row![].spacing(24).align_y(Alignment::End);
-    for tab in SearchTab::ALL {
-        let count = catalog.count_for_search_tab(tab);
-        tabs_row = tabs_row.push(search_tab_item(tab, catalog.search.active_tab, count));
-    }
-
-    let baseline = container(horizontal_space())
-        .height(Length::Fixed(1.0))
-        .width(Length::Fill)
-        .style(theme::horizontal_divider);
-
-    column![tabs_row, baseline].spacing(0).into()
-}
-
-/// Render a single search category tab item.
-fn search_tab_item<'a>(
-    tab: SearchTab,
-    current_tab: SearchTab,
-    count: Option<u64>,
-) -> Element<'a, Message> {
-    let is_active = tab == current_tab;
-
-    let label_text = text(tab.label()).size(12).font(theme::FONT_MONO);
-
-    let mut tab_label_row = row![label_text].spacing(6).align_y(Alignment::Center);
-
-    if let Some(c) = count {
-        let count_text = text(format!("[{c}]"))
-            .size(11)
-            .font(theme::FONT_MONO)
-            .color(theme::COLOR_TEXT_MUTED);
-        tab_label_row = tab_label_row.push(count_text);
-    }
-
-    let underline = container(horizontal_space())
-        .height(Length::Fixed(2.0))
-        .width(Length::Fill)
-        .style(theme::collection_tab_underline(is_active));
-
-    let tab_col = column![
-        tab_label_row,
-        vertical_space().height(Length::Fixed(8.0)),
-        underline,
-    ]
-    .align_x(Alignment::Center);
-
-    let tab_btn = button(tab_col)
-        .padding(Padding {
-            top: 4.0,
-            right: 0.0,
-            bottom: 0.0,
-            left: 0.0,
+    let available_width = (catalog.window_width - 220.0 - 48.0).max(0.0);
+    let nav_items = SearchTab::ALL
+        .into_iter()
+        .map(|tab| crate::views::tab_nav::TabNavItem {
+            label: tab.label(),
+            count: catalog.count_for_search_tab(tab),
+            is_active: tab == catalog.search.active_tab,
+            is_enabled: true,
+            on_press: Some(Message::SearchSelectTab(tab)),
         })
-        .style(theme::collection_tab_button(is_active, true));
+        .collect();
 
-    with_pointer(tab_btn.on_press(Message::SearchSelectTab(tab)))
+    crate::views::tab_nav::view_tab_nav(nav_items, available_width, 24.0)
 }
 
 /// Render results body depending on loading, empty, error, or results states.

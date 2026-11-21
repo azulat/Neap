@@ -337,7 +337,11 @@ fn spawn_progressive_playback(
             let mut current_response = response;
 
             loop {
-                if writer_download.is_aborted() || gen_clone.load(Ordering::SeqCst) != my_gen {
+                if writer_download.is_aborted()
+                    || !writer_download.has_active_readers()
+                    || gen_clone.load(Ordering::SeqCst) != my_gen
+                    || writer_download.has_complete_file()
+                {
                     break;
                 }
 
@@ -345,25 +349,49 @@ fn spawn_progressive_playback(
                 if let Some(target_offset) = writer_download.take_seek_request() {
                     info!("Stream seek requested to byte offset {target_offset}; requesting HTTP Range");
                     let range_header = format!("bytes={target_offset}-");
-                    match http_clone
-                        .get(&url_clone)
-                        .header(reqwest::header::RANGE, range_header)
-                        .send()
-                        .await
-                    {
-                        Ok(resp) => {
+                    let range_res = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        http_clone
+                            .get(&url_clone)
+                            .header(reqwest::header::RANGE, range_header)
+                            .send(),
+                    )
+                    .await;
+
+                    match range_res {
+                        Ok(Ok(resp)) => {
                             if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
                                 writer_download.reset_window(target_offset);
                                 current_response = resp;
+                            } else if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                                warn!("HTTP Range {target_offset}- returned 416 Range Not Satisfiable");
+                                writer_download.clear_in_flight_seek();
+                                writer_download.finish();
                             } else if resp.status().is_success() {
+                                warn!(
+                                    "HTTP Range not supported (status {}); falling back to sequential stream",
+                                    resp.status()
+                                );
+                                writer_download.mark_range_unsupported();
                                 writer_download.reset_window(0);
                                 current_response = resp;
                             } else {
-                                warn!("HTTP Range request returned status: {}", resp.status());
+                                let status = resp.status();
+                                error!("HTTP Range request failed with status: {status}");
+                                writer_download
+                                    .fail(format!("HTTP Range request failed: {status}"));
+                                break;
                             }
                         }
-                        Err(e) => {
-                            warn!("HTTP Range request network error: {e}");
+                        Ok(Err(e)) => {
+                            error!("HTTP Range request network error: {e}");
+                            writer_download.fail(format!("HTTP Range request error: {e}"));
+                            break;
+                        }
+                        Err(_) => {
+                            error!("HTTP Range request timed out after 10s");
+                            writer_download.fail("HTTP Range request timed out".into());
+                            break;
                         }
                     }
                     continue;
@@ -384,6 +412,7 @@ fn spawn_progressive_playback(
                 while writer_download.buffered_ahead() >= read_ahead_bytes
                     && !writer_download.is_finished()
                     && !writer_download.is_aborted()
+                    && writer_download.has_active_readers()
                     && gen_clone.load(Ordering::SeqCst) == my_gen
                 {
                     tokio::select! {
@@ -394,14 +423,14 @@ fn spawn_progressive_playback(
                     }
                 }
 
-                if writer_download.is_finished()
-                    || writer_download.is_aborted()
+                if writer_download.is_aborted()
+                    || !writer_download.has_active_readers()
                     || gen_clone.load(Ordering::SeqCst) != my_gen
                 {
                     break;
                 }
 
-                if writer_download.has_seek_request() {
+                if writer_download.is_finished() || writer_download.has_seek_request() {
                     continue;
                 }
 
@@ -416,7 +445,7 @@ fn spawn_progressive_playback(
                             }
                             Ok(Ok(None)) => {
                                 writer_download.finish();
-                                break;
+                                continue;
                             }
                             Ok(Err(e)) => {
                                 error!("Error in progressive audio stream download: {e}");
@@ -565,19 +594,50 @@ fn run_audio_thread(
         let mut active_playback: Option<tokio::task::JoinHandle<()>> = None;
         let active_writer: Arc<Mutex<Option<StreamBufferWriter>>> = Arc::new(Mutex::new(None));
         let mut current_stream: Option<(String, AudioBufferQuality, Option<u64>)> = None;
+        let mut pending_commands: std::collections::VecDeque<AudioCommand> =
+            std::collections::VecDeque::new();
 
         loop {
-            tokio::select! {
-                cmd_opt = command_rx.recv() => {
-                    let cmd = match cmd_opt {
-                        Some(c) => c,
-                        None => {
-                            info!("Audio command channel closed; stopping audio thread");
-                            break;
+            let cmd = if let Some(queued) = pending_commands.pop_front() {
+                queued
+            } else {
+                tokio::select! {
+                    cmd_opt = command_rx.recv() => {
+                        match cmd_opt {
+                            Some(c) => c,
+                            None => {
+                                info!("Audio command channel closed; stopping audio thread");
+                                break;
+                            }
                         }
-                    };
+                    }
 
-                    match cmd {
+                    _ = progress_interval.tick() => {
+                        if is_playing.load(Ordering::SeqCst) {
+                            let (sink_pos, is_empty) = {
+                                let s = sink.lock().unwrap();
+                                (s.get_pos(), s.empty())
+                            };
+                            let base = Duration::from_millis(base_position_ms.load(Ordering::SeqCst));
+                            let mut total_pos = base + sink_pos;
+                            if let Some((_, _, Some(total_dur_secs))) = &current_stream {
+                                total_pos = total_pos.min(Duration::from_secs(*total_dur_secs));
+                            }
+                            let _ = event_tx.send(AudioEvent::Position(total_pos)).await;
+
+                            if is_empty {
+                                is_playing.store(false, Ordering::SeqCst);
+                                base_position_ms.store(0, Ordering::SeqCst);
+                                let _ = event_tx.send(AudioEvent::StateChanged(PlaybackStatus::Stopped)).await;
+                                let _ = event_tx.send(AudioEvent::TrackEnded).await;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            };
+
+            match cmd {
                         AudioCommand::Play { url, start_position, quality, duration_secs } => {
                             info!("Progressive streaming audio: {} (quality: {:?})", url, quality);
                             let my_gen = stream_generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -646,11 +706,12 @@ fn run_audio_thread(
                             let _ = event_tx.send(AudioEvent::StateChanged(PlaybackStatus::Stopped)).await;
                         }
                         AudioCommand::Seek(pos) => {
-                            // Coalesce any queued Seek commands in channel
+                            // Coalesce consecutive Seek commands in channel without dropping other commands
                             let mut target_pos = pos;
-                            while let Ok(cmd) = command_rx.try_recv() {
-                                if let AudioCommand::Seek(new_pos) = cmd {
-                                    target_pos = new_pos;
+                            while let Ok(next_cmd) = command_rx.try_recv() {
+                                match next_cmd {
+                                    AudioCommand::Seek(new_pos) => target_pos = new_pos,
+                                    other => pending_commands.push_back(other),
                                 }
                             }
 
@@ -696,30 +757,6 @@ fn run_audio_thread(
                             volume = vol.clamp(0.0, 1.5);
                             sink.lock().unwrap().set_volume(volume);
                         }
-                    }
-                }
-
-                _ = progress_interval.tick() => {
-                    if is_playing.load(Ordering::SeqCst) {
-                        let (sink_pos, is_empty) = {
-                            let s = sink.lock().unwrap();
-                            (s.get_pos(), s.empty())
-                        };
-                        let base = Duration::from_millis(base_position_ms.load(Ordering::SeqCst));
-                        let mut total_pos = base + sink_pos;
-                        if let Some((_, _, Some(total_dur_secs))) = &current_stream {
-                            total_pos = total_pos.min(Duration::from_secs(*total_dur_secs));
-                        }
-                        let _ = event_tx.send(AudioEvent::Position(total_pos)).await;
-
-                        if is_empty {
-                            is_playing.store(false, Ordering::SeqCst);
-                            base_position_ms.store(0, Ordering::SeqCst);
-                            let _ = event_tx.send(AudioEvent::StateChanged(PlaybackStatus::Stopped)).await;
-                            let _ = event_tx.send(AudioEvent::TrackEnded).await;
-                        }
-                    }
-                }
             }
         }
     });

@@ -14,9 +14,13 @@ Lightweight, native, cross-platform desktop client for Tidal written in pure Rus
 - **Track Context Menu & Playlist Management:**
   - Right-click any track row or click **`...`** in the bottom playback bar to like/unlike, jump to album/artist, queue **Play next** (grid rows), or **Add to playlist**.
   - Adjacent **Add to playlist** submenu featuring **Create new playlist** (staying on the current view), **Show all playlists** (searchable modal dialog), top 8 recent user playlists, and a **Duplicate** confirmation modal (`Cancel` / `Add Anyway`).
+- **Playback Queue & Animated Reordering:**
+  - Dedicated **Queue** view (`Playing now`, priority `Next in queue`, and virtualized `Next from <context>`) with click-to-play and press-and-drag reordering anywhere on track cards, framerate-independent sibling animations, edge auto-scrolling, and full queue persistence across restarts (`queue.json`).
+- **Settings & Navigation History:**
+  - Multi-tab **Settings** (`Streaming`, `General`, `Account`, `About`) with audio quality tier selector (accessible directly by clicking the playback bar quality badge), smooth scrolling toggle, and playback restoration control, plus Back/Forward navigation history in the top bar.
 - **Playback Bar & Session Persistence:**
-  - Lossless / Hi-Res FLAC & AAC progressive streaming, gap-safe pre-buffering, Fisher-Yates shuffle, 3-state repeat (`Off` / `All` / `Once`), inline favorite heart and track options buttons.
-  - Persists volume, mute state, quality tier, shuffle/repeat modes, collection sorts, window geometry, and the **last played track + exact millisecond offset** across restarts.
+  - Lossless / Hi-Res FLAC & AAC progressive streaming with HTTP Range seeking, gap-safe pre-buffering, Fisher-Yates shuffle, 3-state repeat (`Off` / `All` / `Once`), inline favorite heart, queue toggle, and track options buttons.
+  - Persists volume, mute state, quality tier, shuffle/repeat modes, collection sorts, window geometry, the full playback queue, and the **last played track + exact millisecond offset** across restarts.
 - **Framerate-Independent Smooth Scrolling:** Custom `SmoothScroll` widget smoothing discrete mouse-wheel ticks while passing precision touchpad gestures 1:1.
 
 ## Workspace Structure

@@ -8,10 +8,28 @@ use audio::AudioEvent;
 use std::collections::HashSet;
 use std::time::Duration;
 
+use crate::platform::OsMediaCommand;
+use crate::state::catalog::PlaylistAddTarget;
 use crate::state::{
     AlbumSortColumn, CollectionTab, DiscographyFilter, NavTab, PlaylistSortColumn, QueueSection,
     SearchTab, SettingsTab, TrackSortColumn,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutAction {
+    TogglePlayPause,
+    ToggleMute,
+    SeekBackward,
+    SeekForward,
+    PreviousTrack,
+    NextTrack,
+    Stop,
+    VolumeUp,
+    VolumeDown,
+    FocusSearch,
+    NavigateBack,
+    NavigateForward,
+}
 
 pub type SearchIndexPayload = (Vec<CompactTrack>, Vec<CompactAlbum>, Vec<CompactArtist>);
 
@@ -85,7 +103,7 @@ pub enum Message {
         result: Result<(), String>,
     },
 
-    // Track Context Menu & Playlist Additions
+    // Track & Album Context Menus & Playlist Additions
     OpenTrackContextMenu {
         track: Track,
         position: iced::Point,
@@ -94,29 +112,39 @@ pub enum Message {
         track: Track,
         position: iced::Point,
     },
+    OpenAlbumMoreMenu {
+        album: Album,
+        position: iced::Point,
+    },
     CloseTrackContextMenu,
     TrackContextMenuPlayNext(Track),
+    TrackContextMenuAddToQueue(Track),
     TrackContextMenuToggleCollection(Track),
     TrackContextMenuGoToAlbum(Track),
     TrackContextMenuGoToArtist(Track),
+    AlbumMoreMenuPlayNow(Album),
+    AlbumMoreMenuPlayNext(Album),
+    AlbumMoreMenuAddToQueue(Album),
+    AlbumMoreMenuToggleCollection(u64),
+    AlbumMoreMenuGoToArtist(Artist),
     LoadUserPlaylists,
     UserPlaylistsLoaded(Result<Vec<Playlist>, String>),
     SetAddToPlaylistSubmenuOpen(bool),
     ToggleAddToPlaylistSubmenu,
-    OpenAllPlaylistsModal(Track),
+    OpenAllPlaylistsModal(PlaylistAddTarget),
     CloseAllPlaylistsModal,
     AllPlaylistsModalSearchChanged(String),
-    PromptCreatePlaylistWithTrack(Track),
-    AddTrackToPlaylist {
+    PromptCreatePlaylistWithTarget(PlaylistAddTarget),
+    AddTracksToPlaylist {
         playlist_uuid: String,
         playlist_title: String,
-        track_id: u64,
+        track_ids: Vec<u64>,
         allow_duplicates: bool,
     },
-    TrackAddedToPlaylist {
+    TracksAddedToPlaylist {
         playlist_uuid: String,
         playlist_title: String,
-        track_id: u64,
+        track_ids: Vec<u64>,
         outcome: AddToPlaylistOutcome,
     },
     ConfirmAddDuplicateTrack,
@@ -227,8 +255,13 @@ pub enum Message {
         playlist_uuid: String,
         result: Result<Vec<Track>, String>,
     },
+    PlaylistTracksLoadedForQueue {
+        playlist_uuid: String,
+        result: Result<Vec<Track>, String>,
+    },
     PlayPlaylist(Playlist),
     ShufflePlaylist(Playlist),
+    PlaylistAddToQueue(Playlist),
     PlayPlaylistTrack {
         playlist: Box<Playlist>,
         track: Track,
@@ -252,7 +285,10 @@ pub enum Message {
     CloseCreateModal,
     CreatePlaylistSubmitted,
     CreateFolderSubmitted,
-    PlaylistCreated(Result<Playlist, String>),
+    PlaylistCreated {
+        pending_target: Option<PlaylistAddTarget>,
+        result: Result<Playlist, String>,
+    },
     FolderCreated(Result<(), String>),
     NewPlaylistTitleChanged(String),
     NewPlaylistDescriptionChanged(String),
@@ -361,4 +397,9 @@ pub enum Message {
     QueueDragAutoScroll(f32),
     QueueDragEnd,
     QueueDragCancel,
+
+    // Global Keyboard Shortcuts & OS Media Controls
+    WindowHandleReady(Option<isize>),
+    ShortcutTriggered(ShortcutAction),
+    OsMediaCommand(OsMediaCommand),
 }

@@ -6,19 +6,19 @@
 //! - [`view_track_context_menu`] (shared brutalist menu with optional `Play next`)
 //! - [`view_add_to_playlist_submenu`] (`Create new playlist`, top 8 recent playlists, `Show all playlists`)
 
-use api::Track;
+use api::{Album, Track};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::mouse;
 use iced::advanced::renderer;
 use iced::advanced::widget::{Tree, Widget};
 use iced::advanced::{Clipboard, Shell};
 use iced::widget::{button, column, container, mouse_area, row, text};
-use iced::{Alignment, Element, Event, Length, Padding, Rectangle, Size, Vector};
+use iced::{Alignment, Element, Event, Length, Padding, Point, Rectangle, Size, Vector};
 
 use crate::icons;
 use crate::message::Message;
 use crate::pointer::with_pointer;
-use crate::state::catalog::TrackContextMenuState;
+use crate::state::catalog::{ContextMenuTarget, PlaylistAddTarget, TrackContextMenuState};
 use crate::state::CatalogState;
 use crate::theme;
 
@@ -30,8 +30,18 @@ const MENU_ITEM_SPACING: f32 = 2.0;
 /// Returns the vertical pixel offset from the top of `view_track_context_menu`
 /// to the top of the `"Add to playlist"` row so the adjacent submenu aligns flush.
 #[inline]
-pub fn add_to_playlist_y_offset(include_play_next: bool) -> f32 {
-    let rows_before = if include_play_next { 2.0 } else { 1.0 };
+pub fn add_to_playlist_y_offset(target: &ContextMenuTarget) -> f32 {
+    let rows_before = match target {
+        ContextMenuTarget::Track {
+            include_play_next: true,
+            ..
+        } => 3.0, // Play next, Add to queue, Collection
+        ContextMenuTarget::Track {
+            include_play_next: false,
+            ..
+        } => 1.0, // Collection
+        ContextMenuTarget::Album { .. } => 3.0, // Play now, Play next, Add to queue
+    };
     MENU_PADDING + rows_before * (MENU_ITEM_HEIGHT + MENU_ITEM_SPACING)
 }
 
@@ -188,23 +198,29 @@ pub fn track_context_menu_area<'a>(
     TrackContextMenuArea::new(content, track).into()
 }
 
-/// Wrapper widget that intercepts left-click presses on the playback bar `...` button,
-/// capturing the button's top-left layout bounds so the popup menu anchors cleanly above it.
-pub struct PlaybackMenuButtonArea<'a> {
-    content: Element<'a, Message>,
-    track: Track,
+#[derive(Clone)]
+enum MenuAnchorTrigger {
+    PlaybackTrack(Box<Track>),
+    AlbumDetail(Box<Album>),
 }
 
-impl<'a> PlaybackMenuButtonArea<'a> {
-    pub fn new(content: impl Into<Element<'a, Message>>, track: Track) -> Self {
+/// Wrapper widget that intercepts left-click presses on a `...` menu button,
+/// capturing the button's exact layout bounds so the popup menu anchors cleanly to it.
+pub struct AnchoredMenuButtonArea<'a> {
+    content: Element<'a, Message>,
+    trigger: MenuAnchorTrigger,
+}
+
+impl<'a> AnchoredMenuButtonArea<'a> {
+    fn new(content: impl Into<Element<'a, Message>>, trigger: MenuAnchorTrigger) -> Self {
         Self {
             content: content.into(),
-            track,
+            trigger,
         }
     }
 }
 
-impl<'a> Widget<Message, iced::Theme, iced::Renderer> for PlaybackMenuButtonArea<'a> {
+impl<'a> Widget<Message, iced::Theme, iced::Renderer> for AnchoredMenuButtonArea<'a> {
     fn size(&self) -> Size<Length> {
         self.content.as_widget().size()
     }
@@ -273,11 +289,19 @@ impl<'a> Widget<Message, iced::Theme, iced::Renderer> for PlaybackMenuButtonArea
         viewport: &Rectangle,
     ) -> iced::advanced::graphics::core::event::Status {
         if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
-            if cursor.is_over(layout.bounds()) {
-                shell.publish(Message::OpenPlaybackTrackMenu {
-                    track: self.track.clone(),
-                    position: layout.bounds().position(),
-                });
+            let bounds = layout.bounds();
+            if cursor.is_over(bounds) {
+                let msg = match &self.trigger {
+                    MenuAnchorTrigger::PlaybackTrack(track) => Message::OpenPlaybackTrackMenu {
+                        track: (**track).clone(),
+                        position: bounds.position(),
+                    },
+                    MenuAnchorTrigger::AlbumDetail(album) => Message::OpenAlbumMoreMenu {
+                        album: (**album).clone(),
+                        position: Point::new(bounds.x, bounds.y + bounds.height + 4.0),
+                    },
+                };
+                shell.publish(msg);
                 return iced::advanced::graphics::core::event::Status::Captured;
             }
         }
@@ -324,8 +348,8 @@ impl<'a> Widget<Message, iced::Theme, iced::Renderer> for PlaybackMenuButtonArea
     }
 }
 
-impl<'a> From<PlaybackMenuButtonArea<'a>> for Element<'a, Message> {
-    fn from(area: PlaybackMenuButtonArea<'a>) -> Self {
+impl<'a> From<AnchoredMenuButtonArea<'a>> for Element<'a, Message> {
+    fn from(area: AnchoredMenuButtonArea<'a>) -> Self {
         Element::new(area)
     }
 }
@@ -335,7 +359,15 @@ pub fn playback_menu_button_area<'a>(
     content: impl Into<Element<'a, Message>>,
     track: Track,
 ) -> Element<'a, Message> {
-    PlaybackMenuButtonArea::new(content, track).into()
+    AnchoredMenuButtonArea::new(content, MenuAnchorTrigger::PlaybackTrack(Box::new(track))).into()
+}
+
+/// Wraps the album detail `...` button to capture its exact anchor coordinates on click.
+pub fn album_menu_button_area<'a>(
+    content: impl Into<Element<'a, Message>>,
+    album: Album,
+) -> Element<'a, Message> {
+    AnchoredMenuButtonArea::new(content, MenuAnchorTrigger::AlbumDetail(Box::new(album))).into()
 }
 
 fn menu_item_padding() -> Padding {
@@ -392,49 +424,8 @@ fn standard_menu_button<'a>(
         .into()
 }
 
-/// Constructs the floating context menu container for a track.
-pub fn view_track_context_menu<'a>(
-    catalog: &'a CatalogState,
-    menu_state: &'a TrackContextMenuState,
-) -> Element<'a, Message> {
-    let track = &menu_state.track;
-    let is_liked = catalog.is_track_favorite(track.id);
-
-    let mut items: Vec<Element<'a, Message>> = Vec::with_capacity(5);
-
-    // 1. Optional Play next button (shown in table rows, omitted in playback bar menu)
-    if menu_state.include_play_next {
-        items.push(standard_menu_button(
-            icons::ICON_NEXT,
-            theme::COLOR_ACCENT_TEAL,
-            "Play next",
-            Some(Message::TrackContextMenuPlayNext(track.clone())),
-        ));
-    }
-
-    // 2. Collection Toggle button (Remove from / Add to My Collection)
-    let (collection_label, heart_icon, heart_color) = if is_liked {
-        (
-            "Remove from My Collection",
-            icons::ICON_HEART_FILLED,
-            theme::COLOR_ACCENT_TEAL,
-        )
-    } else {
-        (
-            "Add to My Collection",
-            icons::ICON_HEART,
-            theme::COLOR_TEXT_MUTED,
-        )
-    };
-    items.push(standard_menu_button(
-        heart_icon,
-        heart_color,
-        collection_label,
-        Some(Message::TrackContextMenuToggleCollection(track.clone())),
-    ));
-
-    // 3. Add to playlist submenu trigger
-    let chevron_color = if menu_state.is_add_to_playlist_open {
+fn add_to_playlist_trigger<'a>(is_open: bool) -> Element<'a, Message> {
+    let chevron_color = if is_open {
         theme::COLOR_ACCENT_TEAL
     } else {
         theme::COLOR_TEXT_MUTED
@@ -462,41 +453,169 @@ pub fn view_track_context_menu<'a>(
         .height(Length::Fixed(MENU_ITEM_HEIGHT))
         .padding(menu_item_padding())
         .on_press(Message::ToggleAddToPlaylistSubmenu)
-        .style(theme::sort_menu_item_button(
-            menu_state.is_add_to_playlist_open,
-        )),
+        .style(theme::sort_menu_item_button(is_open)),
     );
-    items.push(
-        mouse_area(add_playlist_btn)
-            .on_enter(Message::SetAddToPlaylistSubmenuOpen(true))
-            .into(),
-    );
+    mouse_area(add_playlist_btn)
+        .on_enter(Message::SetAddToPlaylistSubmenuOpen(true))
+        .into()
+}
 
-    // 4. Go to Album button
-    let has_album = track.album.is_some();
-    items.push(standard_menu_button(
-        icons::ICON_ALBUM,
-        if has_album {
-            theme::COLOR_ACCENT_TEAL
-        } else {
-            theme::COLOR_TEXT_DISABLED
-        },
-        "Go to Album",
-        has_album.then(|| Message::TrackContextMenuGoToAlbum(track.clone())),
-    ));
+/// Constructs the floating context menu container for a track or album.
+pub fn view_track_context_menu<'a>(
+    catalog: &'a CatalogState,
+    menu_state: &'a TrackContextMenuState,
+) -> Element<'a, Message> {
+    let mut items: Vec<Element<'a, Message>> = Vec::with_capacity(6);
 
-    // 5. Go to Artist button
-    let has_artist = track.artist.is_some() || !track.artists.is_empty();
-    items.push(standard_menu_button(
-        icons::ICON_PROFILE,
-        if has_artist {
-            theme::COLOR_ACCENT_TEAL
-        } else {
-            theme::COLOR_TEXT_DISABLED
-        },
-        "Go to Artist",
-        has_artist.then(|| Message::TrackContextMenuGoToArtist(track.clone())),
-    ));
+    match &menu_state.target {
+        ContextMenuTarget::Track {
+            track,
+            include_play_next,
+        } => {
+            let track = track.as_ref();
+            let is_liked = catalog.is_track_favorite(track.id);
+
+            // 1. Optional queue actions (shown in table rows, omitted in playback bar menu)
+            if *include_play_next {
+                items.push(standard_menu_button(
+                    icons::ICON_NEXT,
+                    theme::COLOR_ACCENT_TEAL,
+                    "Play next",
+                    Some(Message::TrackContextMenuPlayNext(track.clone())),
+                ));
+                items.push(standard_menu_button(
+                    icons::ICON_QUEUE,
+                    theme::COLOR_ACCENT_TEAL,
+                    "Add to queue",
+                    Some(Message::TrackContextMenuAddToQueue(track.clone())),
+                ));
+            }
+
+            // 2. Collection Toggle button (Remove from / Add to My Collection)
+            let (collection_label, heart_icon, heart_color) = if is_liked {
+                (
+                    "Remove from My Collection",
+                    icons::ICON_HEART_FILLED,
+                    theme::COLOR_ACCENT_TEAL,
+                )
+            } else {
+                (
+                    "Add to My Collection",
+                    icons::ICON_HEART,
+                    theme::COLOR_TEXT_MUTED,
+                )
+            };
+            items.push(standard_menu_button(
+                heart_icon,
+                heart_color,
+                collection_label,
+                Some(Message::TrackContextMenuToggleCollection(track.clone())),
+            ));
+
+            // 3. Add to playlist submenu trigger
+            items.push(add_to_playlist_trigger(menu_state.is_add_to_playlist_open));
+
+            // 4. Go to Album button
+            let has_album = track.album.is_some();
+            items.push(standard_menu_button(
+                icons::ICON_ALBUM,
+                if has_album {
+                    theme::COLOR_ACCENT_TEAL
+                } else {
+                    theme::COLOR_TEXT_DISABLED
+                },
+                "Go to Album",
+                has_album.then(|| Message::TrackContextMenuGoToAlbum(track.clone())),
+            ));
+
+            // 5. Go to Artist button
+            let has_artist = track.artist.is_some() || !track.artists.is_empty();
+            items.push(standard_menu_button(
+                icons::ICON_PROFILE,
+                if has_artist {
+                    theme::COLOR_ACCENT_TEAL
+                } else {
+                    theme::COLOR_TEXT_DISABLED
+                },
+                "Go to Artist",
+                has_artist.then(|| Message::TrackContextMenuGoToArtist(track.clone())),
+            ));
+        }
+        ContextMenuTarget::Album { album, tracks } => {
+            let album = album.as_ref();
+            let has_tracks = !tracks.is_empty();
+            let is_liked = catalog.is_album_favorite(album.id);
+
+            items.push(standard_menu_button(
+                icons::ICON_PLAY,
+                theme::COLOR_ACCENT_TEAL,
+                "Play now",
+                Some(Message::AlbumMoreMenuPlayNow(album.clone())),
+            ));
+            items.push(standard_menu_button(
+                icons::ICON_NEXT,
+                if has_tracks {
+                    theme::COLOR_ACCENT_TEAL
+                } else {
+                    theme::COLOR_TEXT_DISABLED
+                },
+                "Play next",
+                has_tracks.then(|| Message::AlbumMoreMenuPlayNext(album.clone())),
+            ));
+            items.push(standard_menu_button(
+                icons::ICON_QUEUE,
+                if has_tracks {
+                    theme::COLOR_ACCENT_TEAL
+                } else {
+                    theme::COLOR_TEXT_DISABLED
+                },
+                "Add to queue",
+                has_tracks.then(|| Message::AlbumMoreMenuAddToQueue(album.clone())),
+            ));
+
+            items.push(add_to_playlist_trigger(menu_state.is_add_to_playlist_open));
+
+            let (collection_label, heart_icon, heart_color) = if is_liked {
+                (
+                    "Remove from My Collection",
+                    icons::ICON_HEART_FILLED,
+                    theme::COLOR_ACCENT_TEAL,
+                )
+            } else {
+                (
+                    "Add to My Collection",
+                    icons::ICON_HEART,
+                    theme::COLOR_TEXT_MUTED,
+                )
+            };
+            items.push(standard_menu_button(
+                heart_icon,
+                heart_color,
+                collection_label,
+                Some(Message::AlbumMoreMenuToggleCollection(album.id)),
+            ));
+
+            let artist_opt = album
+                .artist
+                .clone()
+                .or_else(|| album.artists.first().cloned())
+                .or_else(|| {
+                    tracks
+                        .first()
+                        .and_then(|t| t.artist.clone().or_else(|| t.artists.first().cloned()))
+                });
+            items.push(standard_menu_button(
+                icons::ICON_PROFILE,
+                if artist_opt.is_some() {
+                    theme::COLOR_ACCENT_TEAL
+                } else {
+                    theme::COLOR_TEXT_DISABLED
+                },
+                "Go to Artist",
+                artist_opt.map(Message::AlbumMoreMenuGoToArtist),
+            ));
+        }
+    }
 
     let menu_col = column(items).spacing(MENU_ITEM_SPACING);
 
@@ -513,7 +632,7 @@ pub fn view_track_context_menu<'a>(
 /// - Up to 8 most recent user-owned playlists
 pub fn view_add_to_playlist_submenu<'a>(
     catalog: &'a CatalogState,
-    track: &'a Track,
+    target: PlaylistAddTarget,
 ) -> Element<'a, Message> {
     let mut rows: Vec<Element<'a, Message>> = Vec::with_capacity(MAX_SUBMENU_PLAYLISTS + 3);
 
@@ -536,7 +655,7 @@ pub fn view_add_to_playlist_submenu<'a>(
         .width(Length::Fill)
         .height(Length::Fixed(MENU_ITEM_HEIGHT))
         .padding(menu_item_padding())
-        .on_press(Message::PromptCreatePlaylistWithTrack(track.clone()))
+        .on_press(Message::PromptCreatePlaylistWithTarget(target.clone()))
         .style(theme::context_menu_item_button(true)),
     ));
 
@@ -559,7 +678,7 @@ pub fn view_add_to_playlist_submenu<'a>(
         .width(Length::Fill)
         .height(Length::Fixed(MENU_ITEM_HEIGHT))
         .padding(menu_item_padding())
-        .on_press(Message::OpenAllPlaylistsModal(track.clone()))
+        .on_press(Message::OpenAllPlaylistsModal(target.clone()))
         .style(theme::context_menu_item_button(true)),
     ));
 
@@ -632,10 +751,10 @@ pub fn view_add_to_playlist_submenu<'a>(
                 .width(Length::Fill)
                 .height(Length::Fixed(MENU_ITEM_HEIGHT))
                 .padding(menu_item_padding())
-                .on_press(Message::AddTrackToPlaylist {
+                .on_press(Message::AddTracksToPlaylist {
                     playlist_uuid: playlist.uuid.clone(),
                     playlist_title: playlist.title.clone(),
-                    track_id: track.id,
+                    track_ids: target.track_ids.clone(),
                     allow_duplicates: false,
                 })
                 .style(theme::context_menu_item_button(true)),

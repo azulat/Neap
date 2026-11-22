@@ -73,6 +73,7 @@ image = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 mimalloc = { version = "0.1", default-features = false }
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = [

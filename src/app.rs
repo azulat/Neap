@@ -10,9 +10,11 @@ use audio::{AudioEvent, AudioPlayer, PlaybackStatus};
 use iced::widget::{column, container, row, stack, text, text_input};
 use iced::{Alignment, Element, Length, Padding, Subscription, Task};
 
-use crate::message::{AddToPlaylistOutcome, CoverLoadOutcome, Message, SearchResultsPayload};
-use crate::platform;
-use crate::state::catalog::DuplicateTrackPrompt;
+use crate::message::{
+    AddToPlaylistOutcome, CoverLoadOutcome, Message, SearchResultsPayload, ShortcutAction,
+};
+use crate::platform::{self, OsMediaCommand, OsMediaController};
+use crate::state::catalog::{ContextMenuTarget, DuplicateTrackPrompt};
 use crate::state::{
     AlbumSortColumn, AuthState, CatalogState, CollectionTab, NavTab, PlaybackState, SearchTab,
     SettingsTab, SortDirection, ViewRoute,
@@ -24,6 +26,9 @@ pub struct Neap {
     pub client: TidalClient,
     pub player: AudioPlayer,
     pub audio_event_rx: Arc<Mutex<mpsc::Receiver<AudioEvent>>>,
+    pub os_media: Option<OsMediaController>,
+    pub os_media_tx: mpsc::UnboundedSender<OsMediaCommand>,
+    pub os_media_rx: Arc<Mutex<mpsc::UnboundedReceiver<OsMediaCommand>>>,
 
     pub auth: AuthState,
     pub catalog: CatalogState,
@@ -39,6 +44,7 @@ impl Neap {
         let client = TidalClient::with_default_config();
         let (player, event_rx) =
             AudioPlayer::spawn().expect("Failed to initialize audio subsystem");
+        let (os_media_tx, os_media_rx) = mpsc::unbounded_channel();
 
         let settings = crate::storage::UserSettings::load_or_default();
         views::smooth_scroll::set_smooth_scrolling_enabled(settings.smooth_scrolling);
@@ -102,6 +108,9 @@ impl Neap {
             client,
             player,
             audio_event_rx: Arc::new(Mutex::new(event_rx)),
+            os_media: None,
+            os_media_tx,
+            os_media_rx: Arc::new(Mutex::new(os_media_rx)),
             auth: AuthState::CheckingSavedSession,
             catalog,
             playback,
@@ -118,11 +127,16 @@ impl Neap {
                     if let iced::window::raw_window_handle::RawWindowHandle::Win32(h) =
                         handle.as_raw()
                     {
-                        platform::install_window_subclass(h.hwnd.get());
+                        let hwnd = h.hwnd.get();
+                        platform::install_window_subclass(hwnd);
+                        return Some(hwnd);
                     }
+                    #[cfg(not(target_os = "windows"))]
+                    let _ = handle;
+                    None
                 })
             })
-            .discard();
+            .map(Message::WindowHandleReady);
 
         (
             app,
@@ -381,6 +395,9 @@ impl Neap {
             Message::Logout => {
                 let client = self.client.clone();
                 let player = self.player.clone();
+                if let Some(ref mut media) = self.os_media {
+                    media.clear_metadata();
+                }
                 self.auth = AuthState::LoggedOut { error: None };
                 self.catalog = CatalogState::new();
                 self.playback = PlaybackState::new();
@@ -1973,6 +1990,49 @@ impl Neap {
                 }
                 Task::none()
             }
+            Message::PlaylistAddToQueue(playlist) => {
+                if self.catalog.selected_playlist.as_ref().map(|p| &p.uuid) == Some(&playlist.uuid)
+                    && !self.catalog.playlist_tracks.is_empty()
+                {
+                    let tracks = self.catalog.playlist_tracks.clone();
+                    return self.apply_manual_queue_tracks(tracks, false);
+                }
+                let client = self.client.clone();
+                let playlist_uuid = playlist.uuid.clone();
+                let playlist_uuid_fetch = playlist_uuid.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .get_playlist_tracks(&playlist_uuid_fetch)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| Message::PlaylistTracksLoadedForQueue {
+                        playlist_uuid: playlist_uuid.clone(),
+                        result: res,
+                    },
+                )
+            }
+            Message::PlaylistTracksLoadedForQueue {
+                playlist_uuid: _,
+                result,
+            } => {
+                match result {
+                    Ok(tracks) => {
+                        if tracks.is_empty() {
+                            self.catalog
+                                .set_error("This playlist has no tracks.".to_string());
+                            return Task::none();
+                        }
+                        return self.apply_manual_queue_tracks(tracks, false);
+                    }
+                    Err(err) => {
+                        self.catalog
+                            .set_error(format!("Failed to load playlist tracks for queue: {err}"));
+                    }
+                }
+                Task::none()
+            }
             Message::PlayPlaylistTrack {
                 playlist,
                 track,
@@ -2125,6 +2185,7 @@ impl Neap {
                 } else {
                     Some(self.catalog.new_playlist_description.trim().to_string())
                 };
+                let pending_target = self.catalog.pending_playlist_add_target.take();
                 self.catalog.close_create_modal();
                 let client = self.client.clone();
                 Task::perform(
@@ -2134,7 +2195,10 @@ impl Neap {
                             .await
                             .map_err(|e| e.to_string())
                     },
-                    Message::PlaylistCreated,
+                    move |result| Message::PlaylistCreated {
+                        pending_target: pending_target.clone(),
+                        result,
+                    },
                 )
             }
             Message::CreateFolderSubmitted => {
@@ -2149,8 +2213,11 @@ impl Neap {
                     Message::FolderCreated,
                 )
             }
-            Message::PlaylistCreated(res) => {
-                match res {
+            Message::PlaylistCreated {
+                pending_target,
+                result,
+            } => {
+                match result {
                     Ok(playlist) => {
                         self.catalog
                             .collection_playlists
@@ -2159,11 +2226,11 @@ impl Neap {
                         self.catalog.user_playlists.insert(0, playlist.clone());
                         self.catalog.sort_user_playlists_by_recency();
 
-                        if let Some(track) = self.catalog.pending_track_for_new_playlist.take() {
-                            return Task::done(Message::AddTrackToPlaylist {
+                        if let Some(target) = pending_target {
+                            return Task::done(Message::AddTracksToPlaylist {
                                 playlist_uuid: playlist.uuid,
                                 playlist_title: playlist.title,
-                                track_id: track.id,
+                                track_ids: target.track_ids,
                                 allow_duplicates: false,
                             });
                         }
@@ -2171,7 +2238,6 @@ impl Neap {
                         return Task::done(Message::SelectPlaylist(playlist));
                     }
                     Err(err) => {
-                        self.catalog.pending_track_for_new_playlist = None;
                         self.catalog
                             .set_error(format!("Failed to create playlist: {err}"));
                     }
@@ -2569,12 +2635,14 @@ impl Neap {
                 self.persist_settings(true);
                 if self.playback.status != PlaybackStatus::Stopped {
                     self.playback.status = PlaybackStatus::Buffering;
+                    self.sync_os_media(false, true);
                     let player = self.player.clone();
                     tokio::spawn(async move {
                         let _ = player.seek(pos).await;
                     });
                     return self.reconcile_preload_after_seek(pos);
                 }
+                self.sync_os_media(false, true);
                 Task::none()
             }
             Message::SeekPreview(pos) => {
@@ -2588,17 +2656,20 @@ impl Neap {
                 self.persist_settings(true);
                 if self.playback.status != PlaybackStatus::Stopped {
                     self.playback.status = PlaybackStatus::Buffering;
+                    self.sync_os_media(false, true);
                     let player = self.player.clone();
                     tokio::spawn(async move {
                         let _ = player.seek(pos).await;
                     });
                     return self.reconcile_preload_after_seek(pos);
                 }
+                self.sync_os_media(false, true);
                 Task::none()
             }
             Message::SetVolume(vol) => {
                 self.playback.is_muted = false;
                 self.playback.set_volume(vol);
+                self.sync_os_media_volume();
                 self.persist_settings(false);
                 let player = self.player.clone();
                 let clamped = self.playback.volume;
@@ -2609,6 +2680,7 @@ impl Neap {
             }
             Message::ToggleMute => {
                 let target = self.playback.toggle_mute();
+                self.sync_os_media_volume();
                 self.persist_settings(true);
                 let player = self.player.clone();
                 tokio::spawn(async move {
@@ -2677,11 +2749,13 @@ impl Neap {
                             self.last_position_save = Some(now);
                             self.persist_settings(true);
                         }
+                        self.sync_os_media(false, false);
                     }
                     Task::none()
                 }
                 AudioEvent::StateChanged(status) => {
                     self.playback.status = status;
+                    self.sync_os_media(false, true);
                     Task::none()
                 }
                 AudioEvent::ReadyForPreload { for_generation } => {
@@ -2759,6 +2833,7 @@ impl Neap {
                     self.playback.status = PlaybackStatus::Playing;
                     self.catalog.clear_error();
                     self.last_position_save = Some(std::time::Instant::now());
+                    self.sync_os_media(true, true);
                     self.persist_settings(true);
                     self.persist_queue_async();
 
@@ -2799,6 +2874,7 @@ impl Neap {
                     if let Some(next_track) = self.playback.queue.advance_next(true).cloned() {
                         return self.play_resolved_track(next_track);
                     }
+                    self.sync_os_media(false, true);
                     self.persist_settings(true);
                     self.persist_queue_async();
                     Task::none()
@@ -2808,6 +2884,7 @@ impl Neap {
                     self.playback.status = PlaybackStatus::Stopped;
                     self.playback.preload_window_open = false;
                     self.playback.preload = None;
+                    self.sync_os_media(false, true);
                     Task::none()
                 }
             },
@@ -3022,7 +3099,7 @@ impl Neap {
                 Task::none()
             }
 
-            // --- Track Context Menu & Playlist Additions ---
+            // --- Track & Album Context Menus & Playlist Additions ---
             Message::OpenTrackContextMenu { track, position } => {
                 self.catalog.open_track_context_menu(track, position);
                 self.ensure_user_playlists_task()
@@ -3031,26 +3108,31 @@ impl Neap {
                 self.catalog.open_playback_track_menu(track, position);
                 self.ensure_user_playlists_task()
             }
+            Message::OpenAlbumMoreMenu { album, position } => {
+                let tracks = if self
+                    .catalog
+                    .selected_album
+                    .as_ref()
+                    .is_some_and(|selected| selected.id == album.id)
+                {
+                    self.catalog.album_tracks.clone()
+                } else {
+                    Vec::new()
+                };
+                self.catalog.open_album_more_menu(album, tracks, position);
+                self.ensure_user_playlists_task()
+            }
             Message::CloseTrackContextMenu => {
                 self.catalog.close_track_context_menu();
                 Task::none()
             }
             Message::TrackContextMenuPlayNext(track) => {
                 self.catalog.close_track_context_menu();
-                let was_empty =
-                    self.playback.current_track().is_none() && self.playback.queue.is_empty();
-                self.playback.queue.insert_next(track.clone());
-                if was_empty {
-                    self.play_resolved_track(track)
-                } else {
-                    self.persist_queue_async();
-                    let preload_task = self.reconcile_preload();
-                    if self.catalog.is_queue_open {
-                        Task::batch([self.sync_and_fetch_queue_covers(), preload_task])
-                    } else {
-                        preload_task
-                    }
-                }
+                self.apply_manual_queue_tracks(vec![track], true)
+            }
+            Message::TrackContextMenuAddToQueue(track) => {
+                self.catalog.close_track_context_menu();
+                self.apply_manual_queue_tracks(vec![track], false)
             }
             Message::TrackContextMenuToggleCollection(track) => {
                 self.catalog.close_track_context_menu();
@@ -3081,6 +3163,28 @@ impl Neap {
                 } else {
                     Task::none()
                 }
+            }
+            Message::AlbumMoreMenuPlayNow(album) => {
+                self.catalog.close_track_context_menu();
+                Task::done(Message::PlayAlbum(album))
+            }
+            Message::AlbumMoreMenuPlayNext(album) => {
+                let tracks = self.resolve_album_menu_tracks(album.id);
+                self.catalog.close_track_context_menu();
+                self.apply_manual_queue_tracks(tracks, true)
+            }
+            Message::AlbumMoreMenuAddToQueue(album) => {
+                let tracks = self.resolve_album_menu_tracks(album.id);
+                self.catalog.close_track_context_menu();
+                self.apply_manual_queue_tracks(tracks, false)
+            }
+            Message::AlbumMoreMenuToggleCollection(album_id) => {
+                self.catalog.close_track_context_menu();
+                Task::done(Message::ToggleFavoriteAlbum(album_id))
+            }
+            Message::AlbumMoreMenuGoToArtist(artist) => {
+                self.catalog.close_track_context_menu();
+                Task::done(Message::SelectArtist(artist))
             }
             Message::LoadUserPlaylists => {
                 if self.catalog.is_loading_user_playlists {
@@ -3121,8 +3225,8 @@ impl Neap {
                     Task::none()
                 }
             }
-            Message::OpenAllPlaylistsModal(track) => {
-                self.catalog.open_all_playlists_modal(track);
+            Message::OpenAllPlaylistsModal(target) => {
+                self.catalog.open_all_playlists_modal(target);
                 let focus_task = text_input::focus(text_input::Id::new(
                     views::playlists::ALL_PLAYLISTS_SEARCH_INPUT_ID,
                 ));
@@ -3137,26 +3241,30 @@ impl Neap {
                 self.catalog.add_to_playlist_search_query = query;
                 Task::none()
             }
-            Message::PromptCreatePlaylistWithTrack(track) => {
-                self.catalog.prompt_create_playlist_with_track(track);
+            Message::PromptCreatePlaylistWithTarget(target) => {
+                self.catalog.prompt_create_playlist_with_target(target);
                 Task::none()
             }
-            Message::AddTrackToPlaylist {
+            Message::AddTracksToPlaylist {
                 playlist_uuid,
                 playlist_title,
-                track_id,
+                track_ids,
                 allow_duplicates,
             } => {
                 self.catalog.close_track_context_menu();
                 self.catalog.close_all_playlists_modal();
                 self.catalog.duplicate_track_prompt = None;
+                if track_ids.is_empty() {
+                    return Task::none();
+                }
 
                 let client = self.client.clone();
                 let uuid = playlist_uuid.clone();
+                let ids_req = track_ids.clone();
                 Task::perform(
                     async move {
                         match client
-                            .add_track_to_playlist(&uuid, track_id, allow_duplicates)
+                            .add_tracks_to_playlist(&uuid, &ids_req, allow_duplicates)
                             .await
                         {
                             Ok(()) => AddToPlaylistOutcome::Added,
@@ -3166,27 +3274,31 @@ impl Neap {
                             Err(err) => AddToPlaylistOutcome::Error(err.to_string()),
                         }
                     },
-                    move |outcome| Message::TrackAddedToPlaylist {
+                    move |outcome| Message::TracksAddedToPlaylist {
                         playlist_uuid: playlist_uuid.clone(),
                         playlist_title: playlist_title.clone(),
-                        track_id,
+                        track_ids: track_ids.clone(),
                         outcome,
                     },
                 )
             }
-            Message::TrackAddedToPlaylist {
+            Message::TracksAddedToPlaylist {
                 playlist_uuid,
                 playlist_title,
-                track_id,
+                track_ids,
                 outcome,
             } => match outcome {
                 AddToPlaylistOutcome::Added => {
                     let now_iso = current_utc_iso8601();
+                    let count = track_ids.len() as u32;
                     self.catalog
-                        .record_track_added_to_playlist(&playlist_uuid, &now_iso);
-                    let mut tasks =
-                        vec![self
-                            .show_playlist_feedback(format!("Added to {playlist_title}"), false)];
+                        .record_tracks_added_to_playlist(&playlist_uuid, count, &now_iso);
+                    let feedback = if count == 1 {
+                        format!("Added to {playlist_title}")
+                    } else {
+                        format!("Added {count} tracks to {playlist_title}")
+                    };
+                    let mut tasks = vec![self.show_playlist_feedback(feedback, false)];
                     if self
                         .catalog
                         .selected_playlist
@@ -3214,20 +3326,25 @@ impl Neap {
                     self.catalog.duplicate_track_prompt = Some(DuplicateTrackPrompt {
                         playlist_uuid,
                         playlist_title,
-                        track_id,
+                        track_ids,
                     });
                     Task::none()
                 }
                 AddToPlaylistOutcome::Error(err) => {
-                    self.show_playlist_feedback(format!("Failed to add track: {err}"), true)
+                    let noun = if track_ids.len() == 1 {
+                        "track"
+                    } else {
+                        "tracks"
+                    };
+                    self.show_playlist_feedback(format!("Failed to add {noun}: {err}"), true)
                 }
             },
             Message::ConfirmAddDuplicateTrack => {
                 if let Some(prompt) = self.catalog.duplicate_track_prompt.take() {
-                    Task::done(Message::AddTrackToPlaylist {
+                    Task::done(Message::AddTracksToPlaylist {
                         playlist_uuid: prompt.playlist_uuid,
                         playlist_title: prompt.playlist_title,
-                        track_id: prompt.track_id,
+                        track_ids: prompt.track_ids,
                         allow_duplicates: true,
                     })
                 } else {
@@ -3242,6 +3359,91 @@ impl Neap {
                 self.catalog.clear_playlist_action_feedback(gen_id);
                 Task::none()
             }
+
+            // --- Global Keyboard Shortcuts & OS Media Controls ---
+            Message::WindowHandleReady(hwnd) => {
+                self.os_media = OsMediaController::new(hwnd, self.os_media_tx.clone());
+                self.sync_os_media(true, true);
+                self.sync_os_media_volume();
+                Task::none()
+            }
+            Message::ShortcutTriggered(action) => {
+                let is_authenticated = matches!(self.auth, AuthState::Authenticated { .. });
+                let Some(action) =
+                    resolve_shortcut_for_state(action, is_authenticated, self.has_blocking_modal())
+                else {
+                    return Task::none();
+                };
+                match action {
+                    ShortcutAction::TogglePlayPause => Task::done(Message::TogglePlayPause),
+                    ShortcutAction::ToggleMute => Task::done(Message::ToggleMute),
+                    ShortcutAction::SeekBackward => self.seek_relative_secs(-5),
+                    ShortcutAction::SeekForward => self.seek_relative_secs(5),
+                    ShortcutAction::PreviousTrack => Task::done(Message::PreviousTrack),
+                    ShortcutAction::NextTrack => Task::done(Message::NextTrack),
+                    ShortcutAction::Stop => self.stop_playback(),
+                    ShortcutAction::VolumeUp => Task::done(Message::SetVolume(
+                        (self.playback.volume + 0.05).clamp(0.0, 1.0),
+                    )),
+                    ShortcutAction::VolumeDown => Task::done(Message::SetVolume(
+                        (self.playback.volume - 0.05).clamp(0.0, 1.0),
+                    )),
+                    ShortcutAction::FocusSearch => self.focus_search_tab(),
+                    ShortcutAction::NavigateBack => Task::done(Message::NavigateBack),
+                    ShortcutAction::NavigateForward => Task::done(Message::NavigateForward),
+                }
+            }
+            Message::OsMediaCommand(cmd) => match cmd {
+                OsMediaCommand::Play => {
+                    if matches!(
+                        self.playback.status,
+                        PlaybackStatus::Paused | PlaybackStatus::Stopped
+                    ) {
+                        Task::done(Message::TogglePlayPause)
+                    } else {
+                        Task::none()
+                    }
+                }
+                OsMediaCommand::Pause => {
+                    if self.playback.status == PlaybackStatus::Playing {
+                        Task::done(Message::TogglePlayPause)
+                    } else if self.playback.status == PlaybackStatus::Buffering {
+                        let player = self.player.clone();
+                        Task::perform(
+                            async move {
+                                let _ = player.pause().await;
+                            },
+                            |_| {
+                                Message::AudioEventReceived(AudioEvent::StateChanged(
+                                    PlaybackStatus::Paused,
+                                ))
+                            },
+                        )
+                    } else {
+                        Task::none()
+                    }
+                }
+                OsMediaCommand::Toggle => Task::done(Message::TogglePlayPause),
+                OsMediaCommand::Next => Task::done(Message::NextTrack),
+                OsMediaCommand::Previous => Task::done(Message::PreviousTrack),
+                OsMediaCommand::Stop => self.stop_playback(),
+                OsMediaCommand::SeekForward => self.seek_relative_secs(10),
+                OsMediaCommand::SeekBackward => self.seek_relative_secs(-10),
+                OsMediaCommand::SetPosition(pos) => {
+                    let clamped = if let Some(track) = self.playback.current_track() {
+                        pos.min(Duration::from_secs(track.duration))
+                    } else {
+                        pos
+                    };
+                    Task::done(Message::Seek(clamped))
+                }
+                OsMediaCommand::SetVolume(vol) => {
+                    Task::done(Message::SetVolume((vol as f32).clamp(0.0, 1.0)))
+                }
+                OsMediaCommand::Raise => {
+                    iced::window::get_latest().and_then(iced::window::gain_focus)
+                }
+            },
         }
     }
 
@@ -3263,6 +3465,7 @@ impl Neap {
         self.playback.reset_position_throttle();
         self.catalog.clear_error();
         self.last_position_save = Some(std::time::Instant::now());
+        self.sync_os_media(true, true);
         self.persist_settings(true);
 
         let client = self.client.clone();
@@ -3438,6 +3641,7 @@ impl Neap {
         self.playback.status = PlaybackStatus::Playing;
         self.catalog.clear_error();
         self.last_position_save = Some(std::time::Instant::now());
+        self.sync_os_media(true, true);
         self.persist_settings(true);
         self.persist_queue_async();
 
@@ -3545,6 +3749,160 @@ impl Neap {
             },
             Message::ClearPlaylistActionFeedback,
         )
+    }
+
+    fn resolve_album_menu_tracks(&self, album_id: u64) -> Vec<Track> {
+        self.catalog
+            .track_context_menu
+            .as_ref()
+            .and_then(|menu| match &menu.target {
+                ContextMenuTarget::Album { album, tracks } if album.id == album_id => {
+                    Some(tracks.clone())
+                }
+                _ => None,
+            })
+            .filter(|tracks| !tracks.is_empty())
+            .unwrap_or_else(|| self.catalog.album_tracks.clone())
+    }
+
+    fn apply_manual_queue_tracks(
+        &mut self,
+        tracks: Vec<Track>,
+        insert_next: bool,
+    ) -> Task<Message> {
+        if tracks.is_empty() {
+            return Task::none();
+        }
+        let count = tracks.len();
+        let started_track = if insert_next {
+            self.playback.queue.insert_next_many(tracks)
+        } else {
+            self.playback.queue.enqueue_manual_many(tracks)
+        };
+        if let Some(first) = started_track {
+            self.play_resolved_track(first)
+        } else {
+            let feedback = if insert_next {
+                if count == 1 {
+                    "Playing next".to_string()
+                } else {
+                    format!("Playing next ({count} tracks)")
+                }
+            } else if count == 1 {
+                "Added to queue".to_string()
+            } else {
+                format!("Added {count} tracks to queue")
+            };
+            self.persist_queue_async();
+            let preload_task = self.reconcile_preload();
+            let feedback_task = self.show_playlist_feedback(feedback, false);
+            if self.catalog.is_queue_open {
+                Task::batch([
+                    self.sync_and_fetch_queue_covers(),
+                    preload_task,
+                    feedback_task,
+                ])
+            } else {
+                Task::batch([preload_task, feedback_task])
+            }
+        }
+    }
+
+    fn has_blocking_modal(&self) -> bool {
+        self.catalog.duplicate_track_prompt.is_some()
+            || self.catalog.add_to_playlist_modal_target.is_some()
+            || self.catalog.is_create_playlist_modal_open
+            || self.catalog.is_create_folder_modal_open
+    }
+
+    fn seek_relative_secs(&mut self, delta_secs: i64) -> Task<Message> {
+        let Some(track) = self.playback.current_track() else {
+            return Task::none();
+        };
+        let max_pos = Duration::from_secs(track.duration);
+        let current = self.playback.current_position;
+        let target = if delta_secs < 0 {
+            current.saturating_sub(Duration::from_secs(delta_secs.unsigned_abs()))
+        } else {
+            current
+                .saturating_add(Duration::from_secs(delta_secs as u64))
+                .min(max_pos)
+        };
+        Task::done(Message::Seek(target))
+    }
+
+    fn stop_playback(&mut self) -> Task<Message> {
+        self.playback.status = PlaybackStatus::Stopped;
+        self.playback.current_position = Duration::ZERO;
+        self.playback.preload_window_open = false;
+        self.playback.preload = None;
+        self.sync_os_media(false, true);
+        self.persist_settings(true);
+        let player = self.player.clone();
+        tokio::spawn(async move {
+            let _ = player.stop().await;
+        });
+        Task::none()
+    }
+
+    fn focus_search_tab(&mut self) -> Task<Message> {
+        let needs_navigation = self.catalog.current_tab != NavTab::Search
+            || self.catalog.is_queue_open
+            || self.catalog.selected_album.is_some()
+            || self.catalog.selected_artist.is_some()
+            || self.catalog.selected_playlist.is_some()
+            || self.catalog.selected_folder.is_some();
+
+        let cover_task = if needs_navigation {
+            self.catalog.close_queue();
+            self.catalog.close_track_context_menu();
+            self.catalog.close_album_sort_menu();
+            self.catalog.close_playlist_sort_menu();
+            self.catalog.close_new_menu();
+            self.catalog.close_create_modal();
+            self.catalog.history.navigate_to(ViewRoute::Search);
+            self.catalog.set_tab(NavTab::Search);
+            self.catalog.close_album_detail();
+            self.catalog.close_artist_detail();
+            self.catalog.close_playlist_detail();
+            self.catalog.close_folder_detail();
+            self.sync_and_fetch_search_covers()
+        } else {
+            self.catalog.close_track_context_menu();
+            self.catalog.close_new_menu();
+            Task::none()
+        };
+
+        let focus_task =
+            text_input::focus(text_input::Id::new(views::search::GLOBAL_SEARCH_INPUT_ID));
+        Task::batch(vec![cover_task, focus_task])
+    }
+
+    fn sync_os_media(&mut self, force_metadata: bool, force_playback: bool) {
+        let Some(ref mut media) = self.os_media else {
+            return;
+        };
+        if let Some(track) = self.playback.current_track() {
+            media.set_metadata(track, force_metadata);
+            media.set_playback(
+                self.playback.status,
+                self.playback.current_position,
+                force_playback,
+            );
+        } else {
+            media.clear_metadata();
+        }
+    }
+
+    fn sync_os_media_volume(&mut self) {
+        if let Some(ref mut media) = self.os_media {
+            let effective = if self.playback.is_muted {
+                0.0
+            } else {
+                self.playback.volume
+            };
+            media.set_volume(effective);
+        }
     }
 
     fn apply_route(&mut self, route: ViewRoute) -> Task<Message> {
@@ -4227,6 +4585,17 @@ impl Neap {
             }),
         );
 
+        let os_media_rx = Arc::clone(&self.os_media_rx);
+        let os_media_sub = Subscription::run_with_id(
+            "os-media-commands",
+            iced::stream::channel(32, |mut output| async move {
+                let mut guard = os_media_rx.lock().await;
+                while let Some(cmd) = guard.recv().await {
+                    let _ = output.send(Message::OsMediaCommand(cmd)).await;
+                }
+            }),
+        );
+
         let window_sub = iced::event::listen_with(|event, _status, _id| match event {
             iced::Event::Window(iced::window::Event::Resized(size)) => {
                 Some(Message::WindowResized(size.width, size.height))
@@ -4239,6 +4608,10 @@ impl Neap {
                 Some(Message::WindowCloseRequested)
             }
             _ => None,
+        });
+
+        let shortcut_sub = iced::event::listen_with(|event, status, _id| {
+            map_keyboard_event_raw(&event, status).map(Message::ShortcutTriggered)
         });
 
         let queue_drag_sub = if self.catalog.queue_drag.is_some() {
@@ -4259,7 +4632,14 @@ impl Neap {
             Subscription::none()
         };
 
-        Subscription::batch(vec![auth_sub, audio_sub, window_sub, queue_drag_sub])
+        Subscription::batch(vec![
+            auth_sub,
+            audio_sub,
+            os_media_sub,
+            window_sub,
+            shortcut_sub,
+            queue_drag_sub,
+        ])
     }
 
     pub fn view(&self) -> Element<'_, Message> {
@@ -4385,35 +4765,34 @@ impl Neap {
                 .width(Length::Fill)
                 .height(Length::Fill);
 
-                let app_layout: Element<'_, Message> = if let Some(ref menu_state) =
-                    self.catalog.track_context_menu
-                {
-                    let placement = if menu_state.anchor_above {
-                        views::OverlayPlacement::AbovePoint(menu_state.position)
+                let app_layout: Element<'_, Message> =
+                    if let Some(ref menu_state) = self.catalog.track_context_menu {
+                        let placement = if menu_state.anchor_above {
+                            views::OverlayPlacement::AbovePoint(menu_state.position)
+                        } else {
+                            views::OverlayPlacement::AtPoint(menu_state.position)
+                        };
+                        let submenu = if menu_state.is_add_to_playlist_open {
+                            Some(views::view_add_to_playlist_submenu(
+                                &self.catalog,
+                                menu_state.playlist_add_target(),
+                            ))
+                        } else {
+                            None
+                        };
+                        let submenu_y_offset =
+                            views::context_menu::add_to_playlist_y_offset(&menu_state.target);
+                        views::overlay_context_menu(
+                            app_layout,
+                            views::view_track_context_menu(&self.catalog, menu_state),
+                            submenu,
+                            placement,
+                            submenu_y_offset,
+                            Message::CloseTrackContextMenu,
+                        )
                     } else {
-                        views::OverlayPlacement::AtPoint(menu_state.position)
+                        app_layout.into()
                     };
-                    let submenu = if menu_state.is_add_to_playlist_open {
-                        Some(views::view_add_to_playlist_submenu(
-                            &self.catalog,
-                            &menu_state.track,
-                        ))
-                    } else {
-                        None
-                    };
-                    let submenu_y_offset =
-                        views::context_menu::add_to_playlist_y_offset(menu_state.include_play_next);
-                    views::overlay_context_menu(
-                        app_layout,
-                        views::view_track_context_menu(&self.catalog, menu_state),
-                        submenu,
-                        placement,
-                        submenu_y_offset,
-                        Message::CloseTrackContextMenu,
-                    )
-                } else {
-                    app_layout.into()
-                };
 
                 if self.catalog.duplicate_track_prompt.is_some() {
                     views::overlay_modal(
@@ -4421,10 +4800,10 @@ impl Neap {
                         views::playlists::view_duplicate_track_modal(),
                         Message::CloseDuplicateTrackModal,
                     )
-                } else if let Some(ref track) = self.catalog.add_to_playlist_modal_track {
+                } else if let Some(ref target) = self.catalog.add_to_playlist_modal_target {
                     views::overlay_modal(
                         app_layout,
-                        views::playlists::view_all_playlists_modal(&self.catalog, track),
+                        views::playlists::view_all_playlists_modal(&self.catalog, target),
                         Message::CloseAllPlaylistsModal,
                     )
                 } else if self.catalog.is_create_playlist_modal_open {
@@ -4607,4 +4986,218 @@ async fn fetch_and_decode_cover(
     }
 
     CoverLoadOutcome::Failed
+}
+
+fn map_keyboard_event_raw(
+    event: &iced::Event,
+    status: iced::event::Status,
+) -> Option<ShortcutAction> {
+    use iced::keyboard::{key::Named, Event as KeyEvent, Key};
+
+    let iced::Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) = event else {
+        return None;
+    };
+
+    match key {
+        Key::Named(Named::MediaPlayPause | Named::MediaPlay | Named::MediaPause) => {
+            return Some(ShortcutAction::TogglePlayPause);
+        }
+        Key::Named(Named::MediaStop) => return Some(ShortcutAction::Stop),
+        Key::Named(Named::MediaTrackNext) => return Some(ShortcutAction::NextTrack),
+        Key::Named(Named::MediaTrackPrevious) => return Some(ShortcutAction::PreviousTrack),
+        _ => {}
+    }
+
+    if modifiers.command() && !modifiers.alt() && !modifiers.shift() {
+        match key {
+            Key::Character(c) if c.eq_ignore_ascii_case("f") => {
+                return Some(ShortcutAction::FocusSearch);
+            }
+            Key::Named(Named::ArrowUp) => return Some(ShortcutAction::VolumeUp),
+            Key::Named(Named::ArrowDown) => return Some(ShortcutAction::VolumeDown),
+            Key::Named(Named::ArrowLeft) if status == iced::event::Status::Ignored => {
+                return Some(ShortcutAction::PreviousTrack);
+            }
+            Key::Named(Named::ArrowRight) if status == iced::event::Status::Ignored => {
+                return Some(ShortcutAction::NextTrack);
+            }
+            _ => {}
+        }
+    }
+
+    if modifiers.alt() && !modifiers.command() && !modifiers.shift() {
+        match key {
+            Key::Named(Named::ArrowLeft) => return Some(ShortcutAction::NavigateBack),
+            Key::Named(Named::ArrowRight) => return Some(ShortcutAction::NavigateForward),
+            _ => {}
+        }
+    }
+
+    if status == iced::event::Status::Ignored
+        && !modifiers.command()
+        && !modifiers.control()
+        && !modifiers.alt()
+        && !modifiers.shift()
+    {
+        match key {
+            Key::Named(Named::Space) => return Some(ShortcutAction::TogglePlayPause),
+            Key::Character(c) if c.eq_ignore_ascii_case("m") => {
+                return Some(ShortcutAction::ToggleMute);
+            }
+            Key::Named(Named::ArrowLeft) => return Some(ShortcutAction::SeekBackward),
+            Key::Named(Named::ArrowRight) => return Some(ShortcutAction::SeekForward),
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn resolve_shortcut_for_state(
+    action: ShortcutAction,
+    is_authenticated: bool,
+    has_blocking_modal: bool,
+) -> Option<ShortcutAction> {
+    if !is_authenticated {
+        return None;
+    }
+    let is_media_or_stop = matches!(action, ShortcutAction::Stop);
+    if has_blocking_modal && !is_media_or_stop {
+        return None;
+    }
+    Some(action)
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::{map_keyboard_event_raw, resolve_shortcut_for_state, ShortcutAction};
+    use iced::event::Status;
+    use iced::keyboard::{key::Named, key::Physical, Event as KeyEvent, Key, Location, Modifiers};
+
+    fn key_press(key: Key, modifiers: Modifiers) -> iced::Event {
+        iced::Event::Keyboard(KeyEvent::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+        })
+    }
+
+    #[test]
+    fn unmodified_shortcuts_require_ignored_status() {
+        let space = key_press(Key::Named(Named::Space), Modifiers::empty());
+        assert_eq!(
+            map_keyboard_event_raw(&space, Status::Ignored),
+            Some(ShortcutAction::TogglePlayPause)
+        );
+        assert_eq!(map_keyboard_event_raw(&space, Status::Captured), None);
+
+        let mute = key_press(Key::Character("m".into()), Modifiers::empty());
+        assert_eq!(
+            map_keyboard_event_raw(&mute, Status::Ignored),
+            Some(ShortcutAction::ToggleMute)
+        );
+        assert_eq!(map_keyboard_event_raw(&mute, Status::Captured), None);
+
+        let left = key_press(Key::Named(Named::ArrowLeft), Modifiers::empty());
+        let right = key_press(Key::Named(Named::ArrowRight), Modifiers::empty());
+        assert_eq!(
+            map_keyboard_event_raw(&left, Status::Ignored),
+            Some(ShortcutAction::SeekBackward)
+        );
+        assert_eq!(
+            map_keyboard_event_raw(&right, Status::Ignored),
+            Some(ShortcutAction::SeekForward)
+        );
+        assert_eq!(map_keyboard_event_raw(&left, Status::Captured), None);
+        assert_eq!(map_keyboard_event_raw(&right, Status::Captured), None);
+    }
+
+    #[test]
+    fn ctrl_arrow_lr_respects_text_input_capture_while_ctrl_f_and_volume_work() {
+        let ctrl = Modifiers::COMMAND;
+        let ctrl_left = key_press(Key::Named(Named::ArrowLeft), ctrl);
+        let ctrl_right = key_press(Key::Named(Named::ArrowRight), ctrl);
+        assert_eq!(
+            map_keyboard_event_raw(&ctrl_left, Status::Ignored),
+            Some(ShortcutAction::PreviousTrack)
+        );
+        assert_eq!(
+            map_keyboard_event_raw(&ctrl_right, Status::Ignored),
+            Some(ShortcutAction::NextTrack)
+        );
+        assert_eq!(map_keyboard_event_raw(&ctrl_left, Status::Captured), None);
+        assert_eq!(map_keyboard_event_raw(&ctrl_right, Status::Captured), None);
+
+        let ctrl_f = key_press(Key::Character("f".into()), ctrl);
+        assert_eq!(
+            map_keyboard_event_raw(&ctrl_f, Status::Captured),
+            Some(ShortcutAction::FocusSearch)
+        );
+
+        let ctrl_up = key_press(Key::Named(Named::ArrowUp), ctrl);
+        let ctrl_down = key_press(Key::Named(Named::ArrowDown), ctrl);
+        assert_eq!(
+            map_keyboard_event_raw(&ctrl_up, Status::Captured),
+            Some(ShortcutAction::VolumeUp)
+        );
+        assert_eq!(
+            map_keyboard_event_raw(&ctrl_down, Status::Captured),
+            Some(ShortcutAction::VolumeDown)
+        );
+
+        let alt_left = key_press(Key::Named(Named::ArrowLeft), Modifiers::ALT);
+        let alt_right = key_press(Key::Named(Named::ArrowRight), Modifiers::ALT);
+        assert_eq!(
+            map_keyboard_event_raw(&alt_left, Status::Captured),
+            Some(ShortcutAction::NavigateBack)
+        );
+        assert_eq!(
+            map_keyboard_event_raw(&alt_right, Status::Captured),
+            Some(ShortcutAction::NavigateForward)
+        );
+    }
+
+    #[test]
+    fn hardware_media_keys_always_map() {
+        let play_pause = key_press(Key::Named(Named::MediaPlayPause), Modifiers::empty());
+        let next = key_press(Key::Named(Named::MediaTrackNext), Modifiers::empty());
+        let prev = key_press(Key::Named(Named::MediaTrackPrevious), Modifiers::empty());
+        let stop = key_press(Key::Named(Named::MediaStop), Modifiers::empty());
+
+        assert_eq!(
+            map_keyboard_event_raw(&play_pause, Status::Captured),
+            Some(ShortcutAction::TogglePlayPause)
+        );
+        assert_eq!(
+            map_keyboard_event_raw(&next, Status::Captured),
+            Some(ShortcutAction::NextTrack)
+        );
+        assert_eq!(
+            map_keyboard_event_raw(&prev, Status::Captured),
+            Some(ShortcutAction::PreviousTrack)
+        );
+        assert_eq!(
+            map_keyboard_event_raw(&stop, Status::Captured),
+            Some(ShortcutAction::Stop)
+        );
+    }
+
+    #[test]
+    fn state_guard_blocks_unauthenticated_and_modal_shortcuts() {
+        assert_eq!(
+            resolve_shortcut_for_state(ShortcutAction::TogglePlayPause, false, false),
+            None
+        );
+        assert_eq!(
+            resolve_shortcut_for_state(ShortcutAction::FocusSearch, true, true),
+            None
+        );
+        assert_eq!(
+            resolve_shortcut_for_state(ShortcutAction::FocusSearch, true, false),
+            Some(ShortcutAction::FocusSearch)
+        );
+    }
 }

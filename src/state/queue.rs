@@ -486,6 +486,16 @@ impl PlaybackQueue {
     /// Insert a track into the priority manual queue to be played next.
     /// If the queue is empty, sets this track as the current track.
     pub fn insert_next(&mut self, track: Track) {
+        let _ = self.add_manual_single(track, true);
+    }
+
+    /// Append a track to the end of the priority manual queue.
+    /// Returns `true` if the queue was empty and the track was promoted to active.
+    pub fn enqueue_manual(&mut self, track: Track) -> bool {
+        self.add_manual_single(track, false)
+    }
+
+    fn add_manual_single(&mut self, track: Track, at_front: bool) -> bool {
         if self.is_empty() {
             self.tracks.push(track);
             self.current_index = Some(0);
@@ -494,10 +504,46 @@ impl PlaybackQueue {
                 self.shuffle_indices = vec![0];
                 self.shuffle_pos = 0;
             }
-            return;
+            return true;
         }
 
-        self.manual_queue.insert(0, track);
+        if at_front {
+            self.manual_queue.insert(0, track);
+        } else {
+            self.manual_queue.push(track);
+        }
+        false
+    }
+
+    /// Insert multiple tracks at the front of `manual_queue` preserving their order.
+    /// If the queue was empty, starts playback with the first track and returns it.
+    pub fn insert_next_many(&mut self, tracks: Vec<Track>) -> Option<Track> {
+        self.add_manual_batch(tracks, true)
+    }
+
+    /// Append multiple tracks to the end of `manual_queue` preserving their order.
+    /// If the queue was empty, starts playback with the first track and returns it.
+    pub fn enqueue_manual_many(&mut self, tracks: Vec<Track>) -> Option<Track> {
+        self.add_manual_batch(tracks, false)
+    }
+
+    fn add_manual_batch(&mut self, tracks: Vec<Track>, at_front: bool) -> Option<Track> {
+        if tracks.is_empty() {
+            return None;
+        }
+        if self.is_empty() {
+            let mut iter = tracks.into_iter();
+            let first = iter.next()?;
+            self.set_tracks(vec![first.clone()], Some(0));
+            self.manual_queue.extend(iter);
+            return Some(first);
+        }
+        if at_front {
+            self.manual_queue.splice(0..0, tracks);
+        } else {
+            self.manual_queue.extend(tracks);
+        }
+        None
     }
 
     /// Loads tracks into the queue and starts sequential playback from the specified index.
@@ -1232,5 +1278,72 @@ mod tests {
         // At last track in shuffle cycle, peek_next(true) wraps to next cycle consistently
         let wrap_expected = queue.peek_next(true).unwrap().id;
         assert_eq!(queue.advance_next(true).unwrap().id, wrap_expected);
+    }
+
+    #[test]
+    fn test_enqueue_manual_and_batch_ordering() {
+        let mut queue = PlaybackQueue::new();
+        queue.play_sequential(create_dummy_tracks(5), 0); // Playing 0, context upcoming: 1..4
+
+        let mut next_track = create_dummy_tracks(1).pop().unwrap();
+        next_track.id = 100;
+        let mut end1 = create_dummy_tracks(1).pop().unwrap();
+        end1.id = 200;
+        let mut end2 = create_dummy_tracks(1).pop().unwrap();
+        end2.id = 300;
+
+        assert!(!queue.enqueue_manual(end1));
+        queue.insert_next(next_track);
+        assert!(!queue.enqueue_manual(end2));
+
+        // Manual queue order: Play next (100), then Add to queue (200, 300)
+        assert_eq!(
+            queue
+                .manual_upcoming()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![100, 200, 300]
+        );
+
+        // Batch insert_next_many preserves relative order before existing manual items
+        let mut b1 = create_dummy_tracks(1).pop().unwrap();
+        b1.id = 50;
+        let mut b2 = create_dummy_tracks(1).pop().unwrap();
+        b2.id = 51;
+        assert!(queue.insert_next_many(vec![b1, b2]).is_none());
+
+        // Batch enqueue_manual_many appends at end of manual queue
+        let mut e1 = create_dummy_tracks(1).pop().unwrap();
+        e1.id = 400;
+        let mut e2 = create_dummy_tracks(1).pop().unwrap();
+        e2.id = 401;
+        assert!(queue.enqueue_manual_many(vec![e1, e2]).is_none());
+
+        assert_eq!(
+            queue
+                .manual_upcoming()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![50, 51, 100, 200, 300, 400, 401]
+        );
+
+        // Empty queue starts first track immediately and queues remainder
+        let mut empty = PlaybackQueue::new();
+        let batch = create_dummy_tracks(3);
+        let first = empty
+            .enqueue_manual_many(batch)
+            .expect("should start first");
+        assert_eq!(first.id, 0);
+        assert_eq!(empty.current_track().unwrap().id, 0);
+        assert_eq!(
+            empty
+                .manual_upcoming()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
     }
 }

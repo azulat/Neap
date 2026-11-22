@@ -353,12 +353,12 @@ pub fn view_album_detail<'a>(
                     .font(theme::FONT_MONO)
                     .color(theme::dim_color(theme::COLOR_BG_BASE, 0.35)),
             ]
-            .spacing(6)
+            .spacing(5)
             .align_y(Alignment::Center),
         )
-        .width(Length::Fixed(96.0))
+        .width(Length::Fixed(76.0))
         .height(Length::Fixed(32.0))
-        .padding([8, 10])
+        .padding([8, 8])
         .style(theme::primary_button)
         .into()
     } else {
@@ -368,12 +368,12 @@ pub fn view_album_detail<'a>(
                     icons::icon(icons::ICON_PLAY, 11.0, theme::COLOR_BG_BASE),
                     text("Play").size(11).font(theme::FONT_MONO),
                 ]
-                .spacing(6)
+                .spacing(5)
                 .align_y(Alignment::Center),
             )
-            .width(Length::Fixed(96.0))
+            .width(Length::Fixed(76.0))
             .height(Length::Fixed(32.0))
-            .padding([8, 10])
+            .padding([8, 8])
             .on_press(Message::PlayAlbum(album.clone()))
             .style(theme::primary_button),
         )
@@ -392,12 +392,12 @@ pub fn view_album_detail<'a>(
                     .font(theme::FONT_MONO)
                     .color(theme::dim_color(theme::COLOR_TEXT_PRIMARY, 0.35)),
             ]
-            .spacing(6)
+            .spacing(5)
             .align_y(Alignment::Center),
         )
-        .width(Length::Fixed(96.0))
+        .width(Length::Fixed(76.0))
         .height(Length::Fixed(32.0))
-        .padding([8, 10])
+        .padding([8, 8])
         .style(theme::secondary_button)
         .into()
     } else {
@@ -407,12 +407,12 @@ pub fn view_album_detail<'a>(
                     icons::icon(icons::ICON_SHUFFLE, 11.0, theme::COLOR_TEXT_PRIMARY),
                     text("Shuffle").size(11).font(theme::FONT_MONO),
                 ]
-                .spacing(6)
+                .spacing(5)
                 .align_y(Alignment::Center),
             )
-            .width(Length::Fixed(96.0))
+            .width(Length::Fixed(76.0))
             .height(Length::Fixed(32.0))
-            .padding([8, 10])
+            .padding([8, 8])
             .on_press(Message::ShuffleAlbum(album.clone()))
             .style(theme::secondary_button),
         )
@@ -452,9 +452,57 @@ pub fn view_album_detail<'a>(
         )
     };
 
-    let action_buttons = row![play_album_btn, shuffle_album_btn, heart_album_btn]
-        .spacing(8)
-        .align_y(Alignment::Center);
+    let is_more_open = catalog.is_album_more_menu_open(album.id);
+    let more_icon_color = if is_tracks_loading {
+        theme::dim_color(theme::COLOR_TEXT_MUTED, 0.35)
+    } else if is_more_open {
+        theme::COLOR_ACCENT_TEAL
+    } else {
+        theme::COLOR_TEXT_PRIMARY
+    };
+    let more_album_btn: Element<'a, Message> = if is_tracks_loading {
+        button(
+            container(icons::icon(icons::ICON_MORE, 15.0, more_icon_color))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+        .width(Length::Fixed(32.0))
+        .height(Length::Fixed(32.0))
+        .padding(0)
+        .style(theme::secondary_button)
+        .into()
+    } else {
+        let btn = with_pointer(
+            button(
+                container(icons::icon(icons::ICON_MORE, 15.0, more_icon_color))
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill),
+            )
+            .width(Length::Fixed(32.0))
+            .height(Length::Fixed(32.0))
+            .padding(0)
+            .on_press(Message::OpenAlbumMoreMenu {
+                album: album.clone(),
+                position: iced::Point::new(300.0, 350.0),
+            })
+            .style(if is_more_open {
+                theme::accent_ghost_button
+            } else {
+                theme::secondary_button
+            }),
+        );
+        crate::views::context_menu::album_menu_button_area(btn, album.clone())
+    };
+
+    // 76 + 8 + 76 + 8 + 32 + 8 + 32 = 240 px (matches 240x240 cover art width)
+    let action_buttons = row![
+        play_album_btn,
+        shuffle_album_btn,
+        heart_album_btn,
+        more_album_btn
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
 
     let cover_col = column![cover_element, action_buttons]
         .spacing(10)

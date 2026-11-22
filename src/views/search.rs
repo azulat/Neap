@@ -47,6 +47,9 @@ pub fn view_search<'a>(
         .into()
 }
 
+/// Stable widget ID for focusing the global search input via `Ctrl+F` / `Cmd+F`.
+pub const GLOBAL_SEARCH_INPUT_ID: &str = "global_search_input";
+
 /// Render the technical search bar at the top of the view.
 fn view_search_bar<'a>(query: &'a str) -> Element<'a, Message> {
     let search_icon = container(icons::icon(
@@ -58,6 +61,7 @@ fn view_search_bar<'a>(query: &'a str) -> Element<'a, Message> {
     .center_y(Length::Fill);
 
     let input = text_input("Search tracks, albums, artists, playlists...", query)
+        .id(text_input::Id::new(GLOBAL_SEARCH_INPUT_ID))
         .on_input(Message::SearchInputChanged)
         .on_submit(Message::SearchSubmit)
         .padding(Padding {

@@ -1883,16 +1883,20 @@ impl TidalClient {
         Ok(all_playlists)
     }
 
-    /// Add a track to a playlist using Tidal's optimistic concurrency `ETag` (`If-None-Match`).
+    /// Add one or more tracks to a playlist using Tidal's optimistic concurrency `ETag` (`If-None-Match`).
     ///
     /// When `allow_duplicates` is `false` (`onDupes=FAIL`), returns
-    /// [`ApiError::DuplicatePlaylistTrack`] if the server reports the track already exists.
-    pub async fn add_track_to_playlist(
+    /// [`ApiError::DuplicatePlaylistTrack`] if the server reports any track already exists.
+    pub async fn add_tracks_to_playlist(
         &self,
         playlist_uuid: &str,
-        track_id: u64,
+        track_ids: &[u64],
         allow_duplicates: bool,
     ) -> Result<(), ApiError> {
+        if track_ids.is_empty() {
+            return Ok(());
+        }
+
         let (token, country, _) = self.auth_context().await?;
         let base = self.config.api_base_url.trim_end_matches('/');
 
@@ -1921,9 +1925,13 @@ impl TidalClient {
             items_url.push_str(&format!("?countryCode={c}"));
         }
 
-        let track_id_str = track_id.to_string();
+        let track_ids_str = track_ids
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
         let on_dupes = if allow_duplicates { "ADD" } else { "FAIL" };
-        let form_params = [("trackIds", track_id_str.as_str()), ("onDupes", on_dupes)];
+        let form_params = [("trackIds", track_ids_str.as_str()), ("onDupes", on_dupes)];
 
         let mut req = self
             .http
@@ -1954,6 +1962,20 @@ impl TidalClient {
         }
 
         Ok(())
+    }
+
+    /// Add a single track to a playlist using Tidal's optimistic concurrency `ETag` (`If-None-Match`).
+    ///
+    /// When `allow_duplicates` is `false` (`onDupes=FAIL`), returns
+    /// [`ApiError::DuplicatePlaylistTrack`] if the server reports the track already exists.
+    pub async fn add_track_to_playlist(
+        &self,
+        playlist_uuid: &str,
+        track_id: u64,
+        allow_duplicates: bool,
+    ) -> Result<(), ApiError> {
+        self.add_tracks_to_playlist(playlist_uuid, &[track_id], allow_duplicates)
+            .await
     }
 
     /// Create a new folder.

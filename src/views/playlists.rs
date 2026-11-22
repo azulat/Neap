@@ -454,7 +454,23 @@ pub fn view_playlist_detail<'a>(
         .style(theme::secondary_button),
     );
 
-    let action_row = row![play_all_btn, shuffle_btn]
+    let add_to_queue_btn = with_pointer(
+        button(
+            row![
+                icons::icon(icons::ICON_QUEUE, 11.0, theme::COLOR_TEXT_PRIMARY),
+                text("Add to queue").size(11).font(theme::FONT_MONO),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Shrink)
+        .height(Length::Fixed(32.0))
+        .padding([8, 12])
+        .on_press(Message::PlaylistAddToQueue(playlist.clone()))
+        .style(theme::secondary_button),
+    );
+
+    let action_row = row![play_all_btn, shuffle_btn, add_to_queue_btn]
         .spacing(8)
         .align_y(Alignment::Center);
 
@@ -981,7 +997,7 @@ pub fn view_create_folder_modal<'a>(catalog: &'a CatalogState) -> Element<'a, Me
 /// Modal dialog listing all user-owned playlists with live title search.
 pub fn view_all_playlists_modal<'a>(
     catalog: &'a CatalogState,
-    track: &'a Track,
+    target: &'a crate::state::catalog::PlaylistAddTarget,
 ) -> Element<'a, Message> {
     let close_btn = with_pointer(
         button(text("✕").size(12).font(theme::FONT_MONO))
@@ -1007,8 +1023,8 @@ pub fn view_all_playlists_modal<'a>(
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let subtitle_str = format!("{} — {}", track.title, track.artists_display());
-    let truncated_subtitle = theme::truncate_text(&subtitle_str, 390.0, 11.0);
+    let subtitle_str = target.label.as_str();
+    let truncated_subtitle = theme::truncate_text(subtitle_str, 390.0, 11.0);
     let subtitle = container(
         text(truncated_subtitle.clone())
             .size(11)
@@ -1081,7 +1097,7 @@ pub fn view_all_playlists_modal<'a>(
             bottom: 0.0,
             left: 10.0,
         })
-        .on_press(Message::PromptCreatePlaylistWithTrack(track.clone()))
+        .on_press(Message::PromptCreatePlaylistWithTarget(target.clone()))
         .style(theme::context_menu_item_button(true)),
     );
 
@@ -1182,10 +1198,10 @@ pub fn view_all_playlists_modal<'a>(
                         bottom: 0.0,
                         left: 10.0,
                     })
-                    .on_press(Message::AddTrackToPlaylist {
+                    .on_press(Message::AddTracksToPlaylist {
                         playlist_uuid: playlist.uuid.clone(),
                         playlist_title: playlist.title.clone(),
-                        track_id: track.id,
+                        track_ids: target.track_ids.clone(),
                         allow_duplicates: false,
                     })
                     .style(theme::context_menu_item_button(true)),

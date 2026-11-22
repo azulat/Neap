@@ -152,20 +152,107 @@ impl std::fmt::Display for PlaylistSortColumn {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaylistAddTarget {
+    pub label: String,
+    pub track_ids: Vec<u64>,
+}
+
+impl PlaylistAddTarget {
+    pub fn from_track(track: &Track) -> Self {
+        Self {
+            label: format!("{} — {}", track.title, track.artists_display()),
+            track_ids: vec![track.id],
+        }
+    }
+
+    pub fn from_album(album: &Album, tracks: &[Track]) -> Self {
+        let count_suffix = if tracks.len() == 1 {
+            "1 track".to_string()
+        } else {
+            format!("{} tracks", tracks.len())
+        };
+        Self {
+            label: format!(
+                "{} — {} ({count_suffix})",
+                album.title,
+                album.artists_display()
+            ),
+            track_ids: tracks.iter().map(|t| t.id).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ContextMenuTarget {
+    Track {
+        track: Box<Track>,
+        include_play_next: bool,
+    },
+    Album {
+        album: Box<Album>,
+        tracks: Vec<Track>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct TrackContextMenuState {
-    pub track: Track,
+    pub target: ContextMenuTarget,
     pub position: iced::Point,
-    pub include_play_next: bool,
     pub anchor_above: bool,
     pub is_add_to_playlist_open: bool,
+}
+
+impl TrackContextMenuState {
+    pub fn include_play_next(&self) -> bool {
+        matches!(
+            self.target,
+            ContextMenuTarget::Track {
+                include_play_next: true,
+                ..
+            }
+        )
+    }
+
+    pub fn track(&self) -> Option<&Track> {
+        match &self.target {
+            ContextMenuTarget::Track { track, .. } => Some(track),
+            ContextMenuTarget::Album { .. } => None,
+        }
+    }
+
+    pub fn album(&self) -> Option<&Album> {
+        match &self.target {
+            ContextMenuTarget::Album { album, .. } => Some(album),
+            ContextMenuTarget::Track { .. } => None,
+        }
+    }
+
+    pub fn is_playback_bar_menu(&self) -> bool {
+        matches!(
+            self.target,
+            ContextMenuTarget::Track {
+                include_play_next: false,
+                ..
+            }
+        )
+    }
+
+    pub fn playlist_add_target(&self) -> PlaylistAddTarget {
+        match &self.target {
+            ContextMenuTarget::Track { track, .. } => PlaylistAddTarget::from_track(track),
+            ContextMenuTarget::Album { album, tracks } => {
+                PlaylistAddTarget::from_album(album, tracks)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DuplicateTrackPrompt {
     pub playlist_uuid: String,
     pub playlist_title: String,
-    pub track_id: u64,
+    pub track_ids: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -956,9 +1043,9 @@ pub struct CatalogState {
     pub user_playlists: Vec<Playlist>,
     pub user_playlists_loaded: bool,
     pub is_loading_user_playlists: bool,
-    pub add_to_playlist_modal_track: Option<Track>,
+    pub add_to_playlist_modal_target: Option<PlaylistAddTarget>,
     pub add_to_playlist_search_query: String,
-    pub pending_track_for_new_playlist: Option<Track>,
+    pub pending_playlist_add_target: Option<PlaylistAddTarget>,
     pub duplicate_track_prompt: Option<DuplicateTrackPrompt>,
     pub playlist_action_feedback: Option<(String, bool)>,
     pub playlist_feedback_gen: u64,
@@ -1058,9 +1145,9 @@ impl Default for CatalogState {
             user_playlists: Vec::new(),
             user_playlists_loaded: false,
             is_loading_user_playlists: false,
-            add_to_playlist_modal_track: None,
+            add_to_playlist_modal_target: None,
             add_to_playlist_search_query: String::new(),
-            pending_track_for_new_playlist: None,
+            pending_playlist_add_target: None,
             duplicate_track_prompt: None,
             playlist_action_feedback: None,
             playlist_feedback_gen: 0,
@@ -2066,7 +2153,7 @@ impl CatalogState {
     pub fn has_active_overlay(&self) -> bool {
         self.is_create_playlist_modal_open
             || self.is_create_folder_modal_open
-            || self.add_to_playlist_modal_track.is_some()
+            || self.add_to_playlist_modal_target.is_some()
             || self.duplicate_track_prompt.is_some()
             || self.is_new_menu_open
             || self.is_playlist_sort_menu_open
@@ -2079,9 +2166,11 @@ impl CatalogState {
         self.close_playlist_sort_menu();
         self.close_new_menu();
         self.track_context_menu = Some(TrackContextMenuState {
-            track,
+            target: ContextMenuTarget::Track {
+                track: Box::new(track),
+                include_play_next: true,
+            },
             position,
-            include_play_next: true,
             anchor_above: false,
             is_add_to_playlist_open: false,
         });
@@ -2092,10 +2181,32 @@ impl CatalogState {
         self.close_playlist_sort_menu();
         self.close_new_menu();
         self.track_context_menu = Some(TrackContextMenuState {
-            track,
+            target: ContextMenuTarget::Track {
+                track: Box::new(track),
+                include_play_next: false,
+            },
             position,
-            include_play_next: false,
             anchor_above: true,
+            is_add_to_playlist_open: false,
+        });
+    }
+
+    pub fn open_album_more_menu(
+        &mut self,
+        album: Album,
+        tracks: Vec<Track>,
+        position: iced::Point,
+    ) {
+        self.close_album_sort_menu();
+        self.close_playlist_sort_menu();
+        self.close_new_menu();
+        self.track_context_menu = Some(TrackContextMenuState {
+            target: ContextMenuTarget::Album {
+                album: Box::new(album),
+                tracks,
+            },
+            position,
+            anchor_above: false,
             is_add_to_playlist_open: false,
         });
     }
@@ -2108,7 +2219,13 @@ impl CatalogState {
     #[inline]
     pub fn is_track_context_menu_open(&self, track_id: u64) -> bool {
         match self.track_context_menu {
-            Some(ref menu) => menu.track.id == track_id && menu.include_play_next,
+            Some(ref menu) => matches!(
+                menu.target,
+                ContextMenuTarget::Track {
+                    ref track,
+                    include_play_next: true
+                } if track.id == track_id
+            ),
             None => false,
         }
     }
@@ -2116,7 +2233,18 @@ impl CatalogState {
     /// Returns whether the bottom playback bar track options menu is currently open.
     #[inline]
     pub fn is_playback_track_menu_open(&self) -> bool {
-        matches!(self.track_context_menu, Some(ref menu) if !menu.include_play_next)
+        self.track_context_menu
+            .as_ref()
+            .is_some_and(TrackContextMenuState::is_playback_bar_menu)
+    }
+
+    /// Returns whether the album detail `...` menu is currently open for `album_id`.
+    #[inline]
+    pub fn is_album_more_menu_open(&self, album_id: u64) -> bool {
+        self.track_context_menu
+            .as_ref()
+            .and_then(TrackContextMenuState::album)
+            .is_some_and(|a| a.id == album_id)
     }
 
     pub fn set_add_to_playlist_submenu_open(&mut self, is_open: bool) {
@@ -3050,10 +3178,10 @@ impl CatalogState {
         self.new_playlist_description.clear();
     }
 
-    pub fn prompt_create_playlist_with_track(&mut self, track: Track) {
+    pub fn prompt_create_playlist_with_target(&mut self, target: PlaylistAddTarget) {
         self.close_track_context_menu();
         self.close_all_playlists_modal();
-        self.pending_track_for_new_playlist = Some(track);
+        self.pending_playlist_add_target = Some(target);
         self.prompt_create_playlist();
     }
 
@@ -3071,7 +3199,7 @@ impl CatalogState {
         self.new_playlist_title.clear();
         self.new_playlist_description.clear();
         self.new_folder_name.clear();
-        self.pending_track_for_new_playlist = None;
+        self.pending_playlist_add_target = None;
     }
 
     pub fn set_user_playlists(&mut self, playlists: Vec<Playlist>) {
@@ -3100,14 +3228,14 @@ impl CatalogState {
         });
     }
 
-    pub fn open_all_playlists_modal(&mut self, track: Track) {
+    pub fn open_all_playlists_modal(&mut self, target: PlaylistAddTarget) {
         self.close_track_context_menu();
-        self.add_to_playlist_modal_track = Some(track);
+        self.add_to_playlist_modal_target = Some(target);
         self.add_to_playlist_search_query.clear();
     }
 
     pub fn close_all_playlists_modal(&mut self) {
-        self.add_to_playlist_modal_track = None;
+        self.add_to_playlist_modal_target = None;
         self.add_to_playlist_search_query.clear();
     }
 
@@ -3120,14 +3248,19 @@ impl CatalogState {
             .collect()
     }
 
-    /// Updates local playlist counts and recency timestamps when a track is added.
-    pub fn record_track_added_to_playlist(&mut self, playlist_uuid: &str, updated_iso: &str) {
+    /// Updates local playlist counts and recency timestamps when tracks are added.
+    pub fn record_tracks_added_to_playlist(
+        &mut self,
+        playlist_uuid: &str,
+        added_count: u32,
+        updated_iso: &str,
+    ) {
         if let Some(p) = self
             .user_playlists
             .iter_mut()
             .find(|p| p.uuid == playlist_uuid)
         {
-            p.number_of_tracks = Some(p.number_of_tracks.unwrap_or(0).saturating_add(1));
+            p.number_of_tracks = Some(p.number_of_tracks.unwrap_or(0).saturating_add(added_count));
             p.last_updated = Some(updated_iso.to_string());
         }
         self.sort_user_playlists_by_recency();
@@ -3135,14 +3268,16 @@ impl CatalogState {
         for item in &mut self.collection_playlists {
             if let PlaylistItem::Playlist(p) = item {
                 if p.uuid == playlist_uuid {
-                    p.number_of_tracks = Some(p.number_of_tracks.unwrap_or(0).saturating_add(1));
+                    p.number_of_tracks =
+                        Some(p.number_of_tracks.unwrap_or(0).saturating_add(added_count));
                     p.last_updated = Some(updated_iso.to_string());
                 }
             }
         }
         if let Some(ref mut p) = self.selected_playlist {
             if p.uuid == playlist_uuid {
-                p.number_of_tracks = Some(p.number_of_tracks.unwrap_or(0).saturating_add(1));
+                p.number_of_tracks =
+                    Some(p.number_of_tracks.unwrap_or(0).saturating_add(added_count));
                 p.last_updated = Some(updated_iso.to_string());
             }
         }
@@ -5222,7 +5357,7 @@ mod tests {
         assert!(state.is_playback_track_menu_open());
         assert!(!state.is_track_context_menu_open(77));
         let menu = state.track_context_menu.as_ref().unwrap();
-        assert!(!menu.include_play_next);
+        assert!(!menu.include_play_next());
         assert!(menu.anchor_above);
     }
 
@@ -5277,7 +5412,7 @@ mod tests {
         assert_eq!(state.user_playlists[2].uuid, "p1");
 
         // Adding a track to p1 increments count and bubbles p1 to index 0
-        state.record_track_added_to_playlist("p1", "2026-11-20T16:00:00Z");
+        state.record_tracks_added_to_playlist("p1", 1, "2026-11-20T16:00:00Z");
         assert_eq!(state.user_playlists[0].uuid, "p1");
         assert_eq!(state.user_playlists[0].number_of_tracks, Some(6));
 
@@ -5301,21 +5436,24 @@ mod tests {
             ..Default::default()
         };
 
-        state.prompt_create_playlist_with_track(track.clone());
+        state.prompt_create_playlist_with_target(PlaylistAddTarget::from_track(&track));
         assert!(state.is_create_playlist_modal_open);
         assert_eq!(
-            state.pending_track_for_new_playlist.as_ref().map(|t| t.id),
-            Some(505)
+            state
+                .pending_playlist_add_target
+                .as_ref()
+                .map(|t| t.track_ids.as_slice()),
+            Some(&[505][..])
         );
 
         state.close_create_modal();
         assert!(!state.is_create_playlist_modal_open);
-        assert!(state.pending_track_for_new_playlist.is_none());
+        assert!(state.pending_playlist_add_target.is_none());
 
         state.duplicate_track_prompt = Some(DuplicateTrackPrompt {
             playlist_uuid: "uuid-1".into(),
             playlist_title: "Chill Mix".into(),
-            track_id: 505,
+            track_ids: vec![505],
         });
         assert!(state.has_active_overlay());
         state.duplicate_track_prompt = None;

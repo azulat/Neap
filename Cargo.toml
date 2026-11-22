@@ -1,9 +1,9 @@
 [package]
 name = "neap"
-version = "0.1.0"
-edition = "2021"
-authors = ["Neap Contributors"]
-license = "GPL-3.0-or-later"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
 publish = false
 
 [[bin]]
@@ -92,3 +92,8 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

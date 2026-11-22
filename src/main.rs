@@ -1,5 +1,7 @@
 //! Neap: Native, lightweight, cross-platform Tidal desktop client.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod icons;
 pub mod message;

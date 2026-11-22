@@ -203,8 +203,8 @@ impl Neap {
                         let session_path = crate::storage::StoragePaths::session_file();
                         let loaded = match client.load_session_from_file(&session_path).await {
                             Ok(session) => Ok(session),
-                            Err(_) => {
-                                // Fallback to legacy default path if portable path doesn't exist yet
+                            Err(_) if !crate::storage::StoragePaths::is_portable() => {
+                                // Fallback to legacy default path when not running in portable mode
                                 if let Ok(legacy_path) =
                                     api::auth::session::AuthSession::default_file_path()
                                 {
@@ -217,6 +217,7 @@ impl Neap {
                                     return Ok(None);
                                 }
                             }
+                            Err(_) => return Ok(None),
                         };
 
                         match loaded {
@@ -411,9 +412,12 @@ impl Neap {
                         client.clear_session().await;
                         let session_path = crate::storage::StoragePaths::session_file();
                         let _ = tokio::fs::remove_file(&session_path).await;
-                        if let Ok(legacy) = api::auth::session::AuthSession::default_file_path() {
-                            if legacy != session_path {
-                                let _ = tokio::fs::remove_file(legacy).await;
+                        if !crate::storage::StoragePaths::is_portable() {
+                            if let Ok(legacy) = api::auth::session::AuthSession::default_file_path()
+                            {
+                                if legacy != session_path {
+                                    let _ = tokio::fs::remove_file(legacy).await;
+                                }
                             }
                         }
                         crate::storage::queue::remove_queue_file_async().await;

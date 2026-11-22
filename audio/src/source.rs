@@ -26,6 +26,7 @@ pub struct SymphoniaSource {
     spec: SignalSpec,
     current_frame_offset: usize,
     track_id: u32,
+    exhausted: bool,
 }
 
 impl SymphoniaSource {
@@ -111,7 +112,7 @@ impl SymphoniaSource {
         let spec = decoded.spec().to_owned();
         let buffer = Self::get_buffer(decoded, &spec);
 
-        Ok(Self {
+        let mut src = Self {
             decoder,
             format: probed.format,
             total_duration,
@@ -119,7 +120,60 @@ impl SymphoniaSource {
             spec,
             current_frame_offset: 0,
             track_id,
-        })
+            exhausted: false,
+        };
+        if src.buffer.samples().is_empty() {
+            src.advance_packet();
+        }
+        Ok(src)
+    }
+
+    /// Returns `true` once the last decoded sample of this stream has been yielded.
+    #[inline]
+    pub fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    fn advance_packet(&mut self) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        loop {
+            let packet = match self.format.next_packet() {
+                Ok(p) => p,
+                Err(_) => {
+                    self.exhausted = true;
+                    return false;
+                }
+            };
+            if packet.track_id() != self.track_id {
+                continue;
+            }
+
+            let mut decoded = self.decoder.decode(&packet);
+            for _ in 0..MAX_DECODE_RETRIES {
+                if decoded.is_err() {
+                    let Ok(next_packet) = self.format.next_packet() else {
+                        self.exhausted = true;
+                        return false;
+                    };
+                    if next_packet.track_id() == self.track_id {
+                        decoded = self.decoder.decode(&next_packet);
+                    }
+                }
+            }
+
+            let Ok(decoded) = decoded else {
+                self.exhausted = true;
+                return false;
+            };
+            decoded.spec().clone_into(&mut self.spec);
+            self.buffer = Self::get_buffer(decoded, &self.spec);
+            self.current_frame_offset = 0;
+            if !self.buffer.samples().is_empty() {
+                return true;
+            }
+        }
     }
 
     fn get_buffer(decoded: AudioBufferRef, spec: &SignalSpec) -> SampleBuffer<i16> {
@@ -176,31 +230,23 @@ impl Iterator for SymphoniaSource {
 
     #[inline]
     fn next(&mut self) -> Option<i16> {
-        if self.current_frame_offset >= self.buffer.len() {
-            let packet = loop {
-                let p = self.format.next_packet().ok()?;
-                if p.track_id() == self.track_id {
-                    break p;
-                }
-            };
-
-            let mut decoded = self.decoder.decode(&packet);
-            for _ in 0..MAX_DECODE_RETRIES {
-                if decoded.is_err() {
-                    let next_packet = self.format.next_packet().ok()?;
-                    if next_packet.track_id() == self.track_id {
-                        decoded = self.decoder.decode(&next_packet);
-                    }
-                }
-            }
-            let decoded = decoded.ok()?;
-            decoded.spec().clone_into(&mut self.spec);
-            self.buffer = Self::get_buffer(decoded, &self.spec);
-            self.current_frame_offset = 0;
+        if self.exhausted {
+            return None;
+        }
+        if self.current_frame_offset >= self.buffer.len() && !self.advance_packet() {
+            return None;
         }
 
         let sample = *self.buffer.samples().get(self.current_frame_offset)?;
         self.current_frame_offset += 1;
+
+        // Pre-decode the next packet (or detect EOF) immediately after yielding the last
+        // sample of the current packet so `current_frame_len()`, `channels()`, and
+        // `sample_rate()` reflect the upcoming audio before `UniformSourceIterator`
+        // bootstraps the next frame.
+        if self.current_frame_offset >= self.buffer.len() {
+            let _ = self.advance_packet();
+        }
         Some(sample)
     }
 }
@@ -208,12 +254,16 @@ impl Iterator for SymphoniaSource {
 impl Source for SymphoniaSource {
     #[inline]
     fn current_frame_len(&self) -> Option<usize> {
-        Some(
-            self.buffer
-                .samples()
-                .len()
-                .saturating_sub(self.current_frame_offset),
-        )
+        if self.exhausted {
+            None
+        } else {
+            Some(
+                self.buffer
+                    .samples()
+                    .len()
+                    .saturating_sub(self.current_frame_offset),
+            )
+        }
     }
 
     #[inline]
@@ -248,9 +298,13 @@ impl Source for SymphoniaSource {
                 underlying_source: "SymphoniaFormat::seek",
             })?;
 
+        self.exhausted = false;
         self.decoder.reset();
         self.refine_position(seek_res)?;
         self.current_frame_offset = (self.current_frame_offset + to_skip).min(self.buffer.len());
+        if self.current_frame_offset >= self.buffer.len() {
+            let _ = self.advance_packet();
+        }
         Ok(())
     }
 }

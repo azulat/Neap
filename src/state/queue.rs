@@ -91,6 +91,8 @@ pub struct PlaybackQueue {
     repeat_mode: RepeatMode,
     #[serde(default)]
     history: Vec<QueueHistoryItem>,
+    #[serde(skip)]
+    next_shuffle_indices: Option<Vec<usize>>,
 }
 
 impl PlaybackQueue {
@@ -249,6 +251,9 @@ impl PlaybackQueue {
 
     pub fn set_repeat_mode(&mut self, mode: RepeatMode) {
         self.repeat_mode = mode;
+        if mode != RepeatMode::All {
+            self.next_shuffle_indices = None;
+        }
     }
 
     pub fn set_shuffled(&mut self, shuffled: bool) {
@@ -259,11 +264,15 @@ impl PlaybackQueue {
 
     pub fn cycle_repeat(&mut self) -> RepeatMode {
         self.repeat_mode = self.repeat_mode.next();
+        if self.repeat_mode != RepeatMode::All {
+            self.next_shuffle_indices = None;
+        }
         self.repeat_mode
     }
 
     pub fn toggle_shuffle(&mut self) -> bool {
         self.is_shuffled = !self.is_shuffled;
+        self.next_shuffle_indices = None;
         if self.is_shuffled {
             self.generate_shuffle(self.current_index);
         } else {
@@ -274,14 +283,7 @@ impl PlaybackQueue {
         self.is_shuffled
     }
 
-    fn generate_shuffle(&mut self, anchor_index: Option<usize>) {
-        let len = self.tracks.len();
-        if len == 0 {
-            self.shuffle_indices.clear();
-            self.shuffle_pos = 0;
-            return;
-        }
-
+    fn build_shuffle_order(len: usize, anchor_index: Option<usize>) -> Vec<usize> {
         let mut indices: Vec<usize> = (0..len).collect();
         let mut rng = SimpleRng::new();
 
@@ -298,8 +300,68 @@ impl PlaybackQueue {
             }
         }
 
-        self.shuffle_indices = indices;
+        indices
+    }
+
+    fn generate_shuffle(&mut self, anchor_index: Option<usize>) {
+        self.next_shuffle_indices = None;
+        let len = self.tracks.len();
+        if len == 0 {
+            self.shuffle_indices.clear();
+            self.shuffle_pos = 0;
+            return;
+        }
+
+        self.shuffle_indices = Self::build_shuffle_order(len, anchor_index);
         self.shuffle_pos = 0;
+    }
+
+    /// Preview the track that `advance_next(is_natural_end)` would select next without mutating playback position.
+    /// Pre-generates the next shuffle cycle if needed on `RepeatMode::All` wrap-around so preview and advance match.
+    pub fn peek_next(&mut self, is_natural_end: bool) -> Option<&Track> {
+        if self.is_empty() {
+            return None;
+        }
+
+        if is_natural_end && self.repeat_mode == RepeatMode::Once {
+            return self.current_track();
+        }
+
+        if !self.manual_queue.is_empty() {
+            return self.manual_queue.first();
+        }
+
+        if self.tracks.is_empty() {
+            return None;
+        }
+
+        if self.is_shuffled && !self.shuffle_indices.is_empty() {
+            if self.shuffle_pos + 1 < self.shuffle_indices.len() {
+                let idx = self.shuffle_indices[self.shuffle_pos + 1];
+                self.tracks.get(idx)
+            } else if self.repeat_mode == RepeatMode::All {
+                let len = self.tracks.len();
+                let next_order = self
+                    .next_shuffle_indices
+                    .get_or_insert_with(|| Self::build_shuffle_order(len, None));
+                if next_order.len() != len {
+                    *next_order = Self::build_shuffle_order(len, None);
+                }
+                next_order.first().and_then(|&idx| self.tracks.get(idx))
+            } else {
+                None
+            }
+        } else if let Some(curr) = self.current_index {
+            if curr + 1 < self.tracks.len() {
+                self.tracks.get(curr + 1)
+            } else if self.repeat_mode == RepeatMode::All {
+                self.tracks.first()
+            } else {
+                None
+            }
+        } else {
+            self.tracks.first()
+        }
     }
 
     /// Select the next track in the queue, prioritizing manual queue items,
@@ -332,8 +394,16 @@ impl PlaybackQueue {
                 self.shuffle_pos += 1;
                 Some(self.shuffle_indices[self.shuffle_pos])
             } else if self.repeat_mode == RepeatMode::All {
-                self.generate_shuffle(None);
-                self.shuffle_pos = 0;
+                if let Some(prebuilt) = self
+                    .next_shuffle_indices
+                    .take()
+                    .filter(|v| v.len() == self.tracks.len())
+                {
+                    self.shuffle_indices = prebuilt;
+                    self.shuffle_pos = 0;
+                } else {
+                    self.generate_shuffle(None);
+                }
                 self.shuffle_indices.first().copied()
             } else {
                 None
@@ -527,6 +597,7 @@ impl PlaybackQueue {
     }
 
     pub fn remove_context_upcoming(&mut self, upcoming_idx: usize) -> bool {
+        self.next_shuffle_indices = None;
         let Some(track_idx) = self.resolve_context_upcoming_index(upcoming_idx) else {
             return false;
         };
@@ -584,6 +655,7 @@ impl PlaybackQueue {
     }
 
     pub fn move_context_upcoming(&mut self, from: usize, to: usize) -> bool {
+        self.next_shuffle_indices = None;
         let upcoming_len = self.context_upcoming().len();
         if from >= upcoming_len || to >= upcoming_len || from == to {
             return false;
@@ -634,6 +706,7 @@ impl PlaybackQueue {
     /// Clear all upcoming tracks (`manual_queue` and remaining context tracks)
     /// while preserving the currently playing track uninterrupted.
     pub fn clear_upcoming(&mut self) {
+        self.next_shuffle_indices = None;
         self.manual_queue.clear();
 
         if self.current_manual_track.is_some() {
@@ -1115,6 +1188,7 @@ mod tests {
             is_shuffled: true,
             repeat_mode: RepeatMode::All,
             history: vec![QueueHistoryItem::Context(1), QueueHistoryItem::Context(99)],
+            next_shuffle_indices: None,
         };
 
         queue.sanitize_after_load();
@@ -1123,5 +1197,40 @@ mod tests {
         assert!(queue.shuffle_pos < 3);
         assert_eq!(queue.history.len(), 1);
         assert_eq!(queue.current_track().unwrap().id, 0);
+    }
+
+    #[test]
+    fn test_peek_next_matches_advance_next_across_modes() {
+        let mut queue = PlaybackQueue::new();
+        queue.play_sequential(create_dummy_tracks(3), 0);
+
+        // Sequential
+        assert_eq!(queue.peek_next(true).unwrap().id, 1);
+        assert_eq!(queue.advance_next(true).unwrap().id, 1);
+
+        // Manual queue priority
+        let mut manual = create_dummy_tracks(1).pop().unwrap();
+        manual.id = 900;
+        queue.insert_next(manual);
+        assert_eq!(queue.peek_next(true).unwrap().id, 900);
+        assert_eq!(queue.advance_next(true).unwrap().id, 900);
+
+        // Repeat Once (natural vs manual)
+        queue.set_repeat_mode(RepeatMode::Once);
+        assert_eq!(queue.peek_next(true).unwrap().id, 900);
+        assert_eq!(queue.peek_next(false).unwrap().id, 2);
+        assert_eq!(queue.advance_next(true).unwrap().id, 900);
+
+        // Shuffle + Repeat All wrap-around
+        queue.set_repeat_mode(RepeatMode::All);
+        queue.play_shuffled(create_dummy_tracks(4));
+        queue.set_repeat_mode(RepeatMode::All);
+        for _ in 0..3 {
+            let expected = queue.peek_next(true).unwrap().id;
+            assert_eq!(queue.advance_next(true).unwrap().id, expected);
+        }
+        // At last track in shuffle cycle, peek_next(true) wraps to next cycle consistently
+        let wrap_expected = queue.peek_next(true).unwrap().id;
+        assert_eq!(queue.advance_next(true).unwrap().id, wrap_expected);
     }
 }

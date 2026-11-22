@@ -61,6 +61,7 @@ pub enum Message {
 
     // Settings
     SetQualityTier(api::TidalQualityTier),
+    ToggleGaplessPlayback,
     ToggleRestorePlaybackOnLaunch,
     ToggleSmoothScrolling,
     ClearImageCache,
@@ -157,6 +158,7 @@ pub enum Message {
     },
     AlbumCoverLoaded {
         album_id: u64,
+        requested_size: u32,
         outcome: CoverLoadOutcome,
     },
     PlayAlbum(Album),
@@ -312,8 +314,21 @@ pub enum Message {
     StreamSwapped(Result<(), String>),
     StreamUrlResolved {
         track: Track,
+        generation: u64,
         start_position: Option<Duration>,
         result: Result<String, String>,
+    },
+    PreloadUrlResolved {
+        track: Track,
+        generation: u64,
+        quality: api::TidalQualityTier,
+        is_repeat_once: bool,
+        result: Result<String, String>,
+    },
+    PreloadCoverLoaded {
+        track_id: u64,
+        generation: u64,
+        decoded: Option<(u32, u32, Vec<u8>)>,
     },
     CoverImageLoaded {
         track_id: u64,

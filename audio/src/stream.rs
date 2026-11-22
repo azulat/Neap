@@ -192,7 +192,33 @@ impl StreamBufferWriter {
     pub fn has_complete_file(&self) -> bool {
         let (lock, _) = &*self.inner;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.is_finished && guard.window_offset == 0 && guard.seek_request.is_none()
+        guard.is_finished
+            && !guard.is_aborted
+            && guard.error.is_none()
+            && guard.window_offset == 0
+            && guard.seek_request.is_none()
+    }
+
+    /// Create a fresh [`StreamReader`] starting at byte 0 if the entire stream is
+    /// still intact in memory (`has_complete_file()`).
+    pub fn try_clone_reader_from_start(&self) -> Option<StreamReader> {
+        let (lock, _) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_finished
+            && !guard.is_aborted
+            && guard.error.is_none()
+            && guard.window_offset == 0
+            && guard.seek_request.is_none()
+        {
+            guard.active_readers += 1;
+            Some(StreamReader {
+                inner: self.inner.clone(),
+                seek_notify: self.seek_notify.clone(),
+                position: 0,
+            })
+        } else {
+            None
+        }
     }
 
     /// Disable subsequent HTTP Range requests when the server ignores `Range` headers.

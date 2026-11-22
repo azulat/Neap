@@ -650,6 +650,25 @@ pub fn table_header_button(
     }
 }
 
+/// Clickable album cover art button (matches `cover_placeholder` at rest, highlights border to Studio Teal on hover).
+pub fn cover_link_button(_theme: &iced::Theme, status: button::Status) -> button::Style {
+    let border_color = match status {
+        button::Status::Hovered => COLOR_ACCENT_TEAL,
+        button::Status::Pressed => COLOR_ACCENT_TEAL_PRESSED,
+        _ => COLOR_BORDER_MEDIUM,
+    };
+    button::Style {
+        background: Some(Background::Color(COLOR_SURFACE_CARD)),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        text_color: COLOR_TEXT_MUTED,
+        ..Default::default()
+    }
+}
+
 /// Clickable link button inside a table row (no padding, transparent background, highlights to Studio Teal on hover).
 pub fn table_link_button(
     base_color: Color,

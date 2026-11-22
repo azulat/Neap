@@ -201,7 +201,10 @@ fn quality_option_card<'a>(
     )
 }
 
-fn view_streaming_tab<'a>(active_quality: TidalQualityTier) -> Element<'a, Message> {
+fn view_streaming_tab<'a>(
+    active_quality: TidalQualityTier,
+    settings: &'a UserSettings,
+) -> Element<'a, Message> {
     let quality_list = column![
         quality_option_card(TidalQualityTier::Max, active_quality),
         quality_option_card(TidalQualityTier::High, active_quality),
@@ -225,7 +228,27 @@ fn view_streaming_tab<'a>(active_quality: TidalQualityTier) -> Element<'a, Messa
     .width(Length::Fill)
     .style(theme::settings_card_container);
 
-    column![quality_section]
+    let playback_section = container(
+        column![
+            section_heading(
+                "Playback",
+                "Configure seamless transitions between queued tracks.",
+            ),
+            toggle_setting_row(
+                "Gapless playback",
+                "Preload the next track within the active buffer window for uninterrupted transitions.",
+                settings.gapless_playback,
+                Message::ToggleGaplessPlayback,
+            ),
+        ]
+        .spacing(14)
+        .width(Length::Fill),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(theme::settings_card_container);
+
+    column![quality_section, playback_section]
         .spacing(16)
         .max_width(760.0)
         .width(Length::Fill)
@@ -468,7 +491,7 @@ pub fn view_settings<'a>(
     let nav_bar = view_settings_nav(active_tab);
 
     let body: Element<'a, Message> = match active_tab {
-        SettingsTab::Streaming => view_streaming_tab(active_quality),
+        SettingsTab::Streaming => view_streaming_tab(active_quality, settings),
         SettingsTab::General => view_general_tab(settings),
         SettingsTab::Account => view_account_tab(auth_state),
         SettingsTab::About => view_about_tab(),

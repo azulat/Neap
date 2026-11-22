@@ -12,6 +12,8 @@ pub const PAGE_SIZE: u32 = 30;
 pub const SEARCH_PAGE_SIZE: u32 = 50;
 pub const MAX_CACHED_COVERS: usize = 30;
 pub const MAX_HOVER_CACHED_COVERS: usize = 24;
+pub const ALBUM_THUMB_COVER_SIZE: u32 = 160;
+pub const ALBUM_GRID_COVER_SIZE: u32 = 640;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackSortColumn {
@@ -870,7 +872,9 @@ pub struct CatalogState {
     pub is_loading_albums: bool,
     pub is_loading_more_albums: bool,
     pub album_covers: HashMap<u64, iced::widget::image::Handle>,
+    pub album_cover_sizes: HashMap<u64, u32>,
     pub in_flight_covers: HashSet<u64>,
+    pub in_flight_cover_sizes: HashMap<u64, u32>,
     pub albums_scroll_y: f32,
     pub albums_viewport_height: f32,
     pub albums_scroll_generation: u64,
@@ -1061,7 +1065,9 @@ impl Default for CatalogState {
             playlist_action_feedback: None,
             playlist_feedback_gen: 0,
             album_covers: HashMap::new(),
+            album_cover_sizes: HashMap::new(),
             in_flight_covers: HashSet::new(),
+            in_flight_cover_sizes: HashMap::new(),
             failed_album_covers: HashSet::new(),
             albums_scroll_y: 0.0,
             albums_viewport_height: 800.0,
@@ -1450,7 +1456,7 @@ impl CatalogState {
     pub fn sync_visible_search_covers(
         &mut self,
     ) -> (
-        Vec<(u64, String)>,
+        Vec<(u64, u32, String)>,
         Vec<(u64, String)>,
         Vec<(String, String)>,
     ) {
@@ -1465,7 +1471,7 @@ impl CatalogState {
         };
         let scroll_y = self.search.scroll_y;
 
-        let mut want_albums: Vec<(u64, Option<String>)> = Vec::new();
+        let mut want_albums: Vec<(u64, u32, Option<String>)> = Vec::new();
         let mut want_artists: Vec<(u64, Option<String>)> = Vec::new();
         let mut want_playlists: Vec<(String, Option<String>)> = Vec::new();
 
@@ -1489,12 +1495,20 @@ impl CatalogState {
                             SearchItem::Track(t) => {
                                 if let Some(ref album) = t.album {
                                     self.search.visible_album_ids.insert(album.id);
-                                    want_albums.push((album.id, album.cover_url(160)));
+                                    want_albums.push((
+                                        album.id,
+                                        ALBUM_THUMB_COVER_SIZE,
+                                        album.cover_url(ALBUM_THUMB_COVER_SIZE),
+                                    ));
                                 }
                             }
                             SearchItem::Album(a) => {
                                 self.search.visible_album_ids.insert(a.id);
-                                want_albums.push((a.id, a.cover_url(160)));
+                                want_albums.push((
+                                    a.id,
+                                    ALBUM_THUMB_COVER_SIZE,
+                                    a.cover_url(ALBUM_THUMB_COVER_SIZE),
+                                ));
                             }
                             SearchItem::Playlist(p) => {
                                 self.search.visible_playlist_uuids.insert(p.uuid.clone());
@@ -1517,7 +1531,11 @@ impl CatalogState {
                 if start_idx < end_idx {
                     for album in &self.search.albums[start_idx..end_idx] {
                         self.search.visible_album_ids.insert(album.id);
-                        want_albums.push((album.id, album.cover_url(320)));
+                        want_albums.push((
+                            album.id,
+                            ALBUM_GRID_COVER_SIZE,
+                            album.cover_url(ALBUM_GRID_COVER_SIZE),
+                        ));
                     }
                 }
             }
@@ -1559,9 +1577,7 @@ impl CatalogState {
         self.update_shared_needed_artist_ids();
         self.update_shared_needed_playlist_uuids();
 
-        if let Ok(needed) = self.shared_needed_album_ids.read() {
-            self.album_covers.retain(|id, _| needed.contains(id));
-        }
+        self.retain_needed_album_covers();
         if let Ok(needed) = self.shared_needed_artist_ids.read() {
             self.artist_covers.retain(|id, _| needed.contains(id));
         }
@@ -1570,14 +1586,11 @@ impl CatalogState {
         }
 
         let mut missing_albums = Vec::new();
-        for (id, url) in want_albums {
-            if !self.album_covers.contains_key(&id)
-                && !self.in_flight_covers.contains(&id)
-                && !self.failed_album_covers.contains(&id)
-            {
+        for (id, size, url) in want_albums {
+            if self.needs_album_cover(id, size) {
                 if let Some(u) = url {
-                    self.in_flight_covers.insert(id);
-                    missing_albums.push((id, u));
+                    self.mark_album_cover_in_flight(id, size);
+                    missing_albums.push((id, size, u));
                 }
             }
         }
@@ -2172,10 +2185,93 @@ impl CatalogState {
         !self.albums_reached_end && (self.albums_next_offset as u64) < self.total_favorite_albums
     }
 
+    /// Retain only needed album covers and their tracked resolutions.
+    pub fn retain_needed_album_covers(&mut self) {
+        if let Ok(needed) = self.shared_needed_album_ids.read() {
+            self.album_covers.retain(|id, _| needed.contains(id));
+            self.album_cover_sizes.retain(|id, _| needed.contains(id));
+        }
+    }
+
+    /// Clear all cached album covers, resolutions, and failure markers.
+    pub fn clear_album_cover_cache(&mut self) {
+        self.album_covers.clear();
+        self.album_cover_sizes.clear();
+        self.in_flight_covers.clear();
+        self.in_flight_cover_sizes.clear();
+        self.failed_album_covers.clear();
+    }
+
+    /// Returns `true` if `album_id` is missing or currently cached/in-flight below `min_size`.
+    pub fn needs_album_cover(&self, album_id: u64, min_size: u32) -> bool {
+        if self.failed_album_covers.contains(&album_id) {
+            return false;
+        }
+        if self.album_covers.contains_key(&album_id) {
+            let cached_size = self
+                .album_cover_sizes
+                .get(&album_id)
+                .copied()
+                .unwrap_or(u32::MAX);
+            if cached_size >= min_size {
+                return false;
+            }
+        }
+        if self.in_flight_covers.contains(&album_id) {
+            let inflight_size = self
+                .in_flight_cover_sizes
+                .get(&album_id)
+                .copied()
+                .unwrap_or(u32::MAX);
+            if inflight_size >= min_size {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn mark_album_cover_in_flight(&mut self, album_id: u64, size: u32) {
+        self.in_flight_covers.insert(album_id);
+        let entry = self.in_flight_cover_sizes.entry(album_id).or_insert(0);
+        if size > *entry {
+            *entry = size;
+        }
+    }
+
+    pub fn finish_album_cover_in_flight(&mut self, album_id: u64, requested_size: u32) {
+        let should_clear = self
+            .in_flight_cover_sizes
+            .get(&album_id)
+            .copied()
+            .is_none_or(|s| s <= requested_size);
+        if should_clear {
+            self.in_flight_covers.remove(&album_id);
+            self.in_flight_cover_sizes.remove(&album_id);
+        }
+    }
+
+    pub fn store_album_cover(
+        &mut self,
+        album_id: u64,
+        requested_size: u32,
+        handle: iced::widget::image::Handle,
+    ) {
+        let existing_size = if self.album_covers.contains_key(&album_id) {
+            self.album_cover_sizes.get(&album_id).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        if requested_size >= existing_size {
+            self.album_covers.insert(album_id, handle);
+            self.album_cover_sizes.insert(album_id, requested_size);
+        }
+    }
+
     /// Synchronize album covers with the visible viewport:
     /// 1. Evicts off-screen covers outside the visible window ± 2 buffer rows (keeping memory strictly bounded).
-    /// 2. Returns a list of `(album_id, cover_url_320)` for visible albums that need cover loading.
-    pub fn sync_visible_album_covers(&mut self) -> Vec<(u64, String)> {
+    /// 2. Returns a list of `(album_id, requested_size, cover_url)` for visible albums
+    ///    that need fetching or upgrading to `ALBUM_GRID_COVER_SIZE`.
+    pub fn sync_visible_album_covers(&mut self) -> Vec<(u64, u32, String)> {
         if self.favorite_albums.is_empty() && self.compact_albums.is_empty() {
             return Vec::new();
         }
@@ -2184,9 +2280,7 @@ impl CatalogState {
         if filtered.is_empty() {
             self.visible_album_ids.clear();
             self.update_shared_needed_album_ids();
-            if let Ok(needed) = self.shared_needed_album_ids.read() {
-                self.album_covers.retain(|id, _| needed.contains(id));
-            }
+            self.retain_needed_album_covers();
             return Vec::new();
         }
 
@@ -2211,7 +2305,7 @@ impl CatalogState {
         let visible_items: Vec<(u64, Option<String>)> = if start_idx < filtered.len() {
             filtered[start_idx..end_idx]
                 .iter()
-                .map(|a| (a.id(), a.cover_url(320)))
+                .map(|a| (a.id(), a.cover_url(ALBUM_GRID_COVER_SIZE)))
                 .collect()
         } else {
             Vec::new()
@@ -2223,20 +2317,15 @@ impl CatalogState {
         self.update_shared_needed_album_ids();
 
         // 1. Evict off-screen covers to keep memory bounded
-        if let Ok(needed) = self.shared_needed_album_ids.read() {
-            self.album_covers.retain(|id, _| needed.contains(id));
-        }
+        self.retain_needed_album_covers();
 
-        // 2. Collect visible albums that need cover fetch at crisp 320x320 resolution
+        // 2. Collect visible albums that need cover fetch or upgrade at crisp 640x640 resolution
         let mut missing_covers = Vec::new();
         for (album_id, cover_url) in visible_items {
-            if !self.album_covers.contains_key(&album_id)
-                && !self.in_flight_covers.contains(&album_id)
-                && !self.failed_album_covers.contains(&album_id)
-            {
+            if self.needs_album_cover(album_id, ALBUM_GRID_COVER_SIZE) {
                 if let Some(url) = cover_url {
-                    self.in_flight_covers.insert(album_id);
-                    missing_covers.push((album_id, url));
+                    self.mark_album_cover_in_flight(album_id, ALBUM_GRID_COVER_SIZE);
+                    missing_covers.push((album_id, ALBUM_GRID_COVER_SIZE, url));
                 }
             }
         }
@@ -2291,7 +2380,7 @@ impl CatalogState {
     }
 
     /// Synchronize album cover cache for tracks currently visible in the Queue view.
-    pub fn sync_visible_queue_covers(&mut self, tracks: &[&Track]) -> Vec<(u64, String)> {
+    pub fn sync_visible_queue_covers(&mut self, tracks: &[&Track]) -> Vec<(u64, u32, String)> {
         self.queue_visible_album_ids.clear();
         let mut missing = Vec::new();
         let mut seen = HashSet::new();
@@ -2302,13 +2391,10 @@ impl CatalogState {
                 if !seen.insert(album.id) {
                     continue;
                 }
-                if !self.album_covers.contains_key(&album.id)
-                    && !self.in_flight_covers.contains(&album.id)
-                    && !self.failed_album_covers.contains(&album.id)
-                {
-                    if let Some(url) = album.cover_url(160) {
-                        self.in_flight_covers.insert(album.id);
-                        missing.push((album.id, url));
+                if self.needs_album_cover(album.id, ALBUM_THUMB_COVER_SIZE) {
+                    if let Some(url) = album.cover_url(ALBUM_THUMB_COVER_SIZE) {
+                        self.mark_album_cover_in_flight(album.id, ALBUM_THUMB_COVER_SIZE);
+                        missing.push((album.id, ALBUM_THUMB_COVER_SIZE, url));
                     }
                 }
             }
@@ -3700,12 +3786,12 @@ mod tests {
         let missing = state.sync_visible_album_covers();
         assert!(!missing.is_empty());
         // Should request top albums
-        assert!(missing.iter().any(|(id, _)| *id == 1));
+        assert!(missing.iter().any(|(id, _, _)| *id == 1));
         assert!(state.shared_needed_album_ids.read().unwrap().contains(&1));
         assert!(state.visible_album_ids.contains(&1));
 
         // Simulate loaded handles for visible items
-        for (id, _) in &missing {
+        for (id, _, _) in &missing {
             state.in_flight_covers.remove(id);
             // Using 1x1 dummy rgba handle
             let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
@@ -3729,7 +3815,7 @@ mod tests {
         state.albums_scroll_y = 0.0;
         let missing_top_again = state.sync_visible_album_covers();
         // Album 1 must be requested again
-        assert!(missing_top_again.iter().any(|(id, _)| *id == 1));
+        assert!(missing_top_again.iter().any(|(id, _, _)| *id == 1));
         assert!(state.shared_needed_album_ids.read().unwrap().contains(&1));
         assert!(state.visible_album_ids.contains(&1));
     }
@@ -5268,7 +5354,7 @@ mod tests {
 
         // 1. Initial viewport fetch
         let missing1 = state.sync_visible_album_covers();
-        assert!(missing1.iter().any(|(id, _)| *id == 5));
+        assert!(missing1.iter().any(|(id, _, _)| *id == 5));
         assert!(state.in_flight_covers.contains(&5));
         assert!(state.shared_needed_album_ids.read().unwrap().contains(&5));
 
@@ -5276,7 +5362,7 @@ mod tests {
         state.albums_scroll_y = 50.0;
         let missing2 = state.sync_visible_album_covers();
         // Album 5 is in-flight, so it shouldn't be duplicated in missing2
-        assert!(!missing2.iter().any(|(id, _)| *id == 5));
+        assert!(!missing2.iter().any(|(id, _, _)| *id == 5));
         // Album 5 MUST remain in in_flight_covers AND in shared_needed_album_ids
         assert!(state.in_flight_covers.contains(&5));
         assert!(state.shared_needed_album_ids.read().unwrap().contains(&5));
@@ -5828,5 +5914,43 @@ mod tests {
         drag.current_y = 325.0;
         drag.recompute_target_index(0.0, stride);
         assert_eq!(drag.target_index, 2);
+    }
+
+    #[test]
+    fn test_album_cover_upgrades_low_res_without_downgrading_high_res() {
+        let mut state = CatalogState::new();
+        let low_handle = iced::widget::image::Handle::from_rgba(1, 1, vec![1, 1, 1, 255]);
+        let high_handle = iced::widget::image::Handle::from_rgba(2, 2, vec![2; 16]);
+
+        // 1. Store 160x160 thumbnail (e.g. from Queue or Search Top Results)
+        state.store_album_cover(42, ALBUM_THUMB_COVER_SIZE, low_handle);
+        assert_eq!(
+            state.album_cover_sizes.get(&42).copied(),
+            Some(ALBUM_THUMB_COVER_SIZE)
+        );
+        assert!(!state.needs_album_cover(42, ALBUM_THUMB_COVER_SIZE));
+
+        // 2. Albums grid / Album detail requires 640x640 -> needs upgrade!
+        assert!(state.needs_album_cover(42, ALBUM_GRID_COVER_SIZE));
+        state.mark_album_cover_in_flight(42, ALBUM_GRID_COVER_SIZE);
+        assert!(!state.needs_album_cover(42, ALBUM_GRID_COVER_SIZE));
+
+        // 3. Upgrade arrives -> replaces cached cover & size
+        state.finish_album_cover_in_flight(42, ALBUM_GRID_COVER_SIZE);
+        state.store_album_cover(42, ALBUM_GRID_COVER_SIZE, high_handle);
+        assert_eq!(
+            state.album_cover_sizes.get(&42).copied(),
+            Some(ALBUM_GRID_COVER_SIZE)
+        );
+        assert!(!state.needs_album_cover(42, ALBUM_GRID_COVER_SIZE));
+        assert!(!state.needs_album_cover(42, ALBUM_THUMB_COVER_SIZE));
+
+        // 4. Late 160x160 response cannot downgrade 640x640
+        let stale_low = iced::widget::image::Handle::from_rgba(1, 1, vec![9, 9, 9, 255]);
+        state.store_album_cover(42, ALBUM_THUMB_COVER_SIZE, stale_low);
+        assert_eq!(
+            state.album_cover_sizes.get(&42).copied(),
+            Some(ALBUM_GRID_COVER_SIZE)
+        );
     }
 }

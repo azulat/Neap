@@ -563,6 +563,11 @@ impl Neap {
 
             // --- Settings ---
             Message::SetQualityTier(tier) => self.apply_quality_tier(tier),
+            Message::ToggleGaplessPlayback => {
+                self.settings.gapless_playback = !self.settings.gapless_playback;
+                self.persist_settings(true);
+                self.reconcile_preload()
+            }
             Message::ToggleRestorePlaybackOnLaunch => {
                 self.settings.restore_playback_on_launch =
                     !self.settings.restore_playback_on_launch;
@@ -576,14 +581,13 @@ impl Neap {
                 Task::none()
             }
             Message::ClearImageCache => {
-                self.catalog.album_covers.clear();
+                self.catalog.clear_album_cover_cache();
                 self.catalog.artist_covers.clear();
                 self.catalog.playlist_covers.clear();
                 self.catalog.hover_album_covers.clear();
                 self.catalog.hover_album_order.clear();
                 self.catalog.hover_artist_covers.clear();
                 self.catalog.hover_artist_order.clear();
-                self.catalog.failed_album_covers.clear();
                 self.catalog.failed_artist_covers.clear();
                 self.catalog.failed_playlist_covers.clear();
                 self.catalog.failed_hover_albums.clear();
@@ -1216,20 +1220,29 @@ impl Neap {
                     Task::none()
                 }
             }
-            Message::AlbumCoverLoaded { album_id, outcome } => {
-                self.catalog.in_flight_covers.remove(&album_id);
+            Message::AlbumCoverLoaded {
+                album_id,
+                requested_size,
+                outcome,
+            } => {
+                self.catalog
+                    .finish_album_cover_in_flight(album_id, requested_size);
                 match outcome {
                     CoverLoadOutcome::Loaded(w, h, pixels) => {
                         if self.catalog.is_album_cover_needed(album_id) {
-                            self.catalog.album_covers.insert(
+                            self.catalog.store_album_cover(
                                 album_id,
+                                requested_size,
                                 iced::widget::image::Handle::from_rgba(w, h, pixels),
                             );
                         }
                     }
                     CoverLoadOutcome::Cancelled => {
                         if self.catalog.is_album_cover_needed(album_id)
-                            && !self.catalog.album_covers.contains_key(&album_id)
+                            && self.catalog.needs_album_cover(
+                                album_id,
+                                crate::state::catalog::ALBUM_GRID_COVER_SIZE,
+                            )
                         {
                             return self.sync_and_fetch_album_covers();
                         }
@@ -1252,7 +1265,7 @@ impl Neap {
                     .history
                     .navigate_to(ViewRoute::AlbumDetail(Box::new(album.clone())));
                 let album_id = album.id;
-                let cover_url = album.cover_url(320);
+                let cover_url = album.cover_url(crate::state::catalog::ALBUM_GRID_COVER_SIZE);
                 self.catalog.select_album(album);
 
                 let client = self.client.clone();
@@ -1284,14 +1297,21 @@ impl Neap {
                     tasks.push(Task::done(Message::SyncFavoriteTrackIds));
                 }
 
-                // Ensure album cover is loaded into catalog cache if not already present
-                if !self.catalog.album_covers.contains_key(&album_id)
-                    && !self.catalog.in_flight_covers.contains(&album_id)
-                    && !self.catalog.failed_album_covers.contains(&album_id)
+                // Ensure album cover is loaded or upgraded to crisp 640x640 resolution
+                if self
+                    .catalog
+                    .needs_album_cover(album_id, crate::state::catalog::ALBUM_GRID_COVER_SIZE)
                 {
                     if let Some(url) = cover_url {
-                        self.catalog.in_flight_covers.insert(album_id);
-                        tasks.push(self.fetch_single_album_cover(album_id, url));
+                        self.catalog.mark_album_cover_in_flight(
+                            album_id,
+                            crate::state::catalog::ALBUM_GRID_COVER_SIZE,
+                        );
+                        tasks.push(self.fetch_single_album_cover(
+                            album_id,
+                            crate::state::catalog::ALBUM_GRID_COVER_SIZE,
+                            url,
+                        ));
                     }
                 }
 
@@ -1325,14 +1345,23 @@ impl Neap {
                                 selected.album_type = full_album.album_type.clone();
                             }
 
-                            // If cover was missing in initial stub, fetch it now with full album's cover url
-                            if !self.catalog.album_covers.contains_key(&album_id)
-                                && !self.catalog.in_flight_covers.contains(&album_id)
-                                && !self.catalog.failed_album_covers.contains(&album_id)
-                            {
-                                if let Some(url) = full_album.cover_url(320) {
-                                    self.catalog.in_flight_covers.insert(album_id);
-                                    return self.fetch_single_album_cover(album_id, url);
+                            // If cover was missing in initial stub (or cached at lower res), fetch at 640x640
+                            if self.catalog.needs_album_cover(
+                                album_id,
+                                crate::state::catalog::ALBUM_GRID_COVER_SIZE,
+                            ) {
+                                if let Some(url) = full_album
+                                    .cover_url(crate::state::catalog::ALBUM_GRID_COVER_SIZE)
+                                {
+                                    self.catalog.mark_album_cover_in_flight(
+                                        album_id,
+                                        crate::state::catalog::ALBUM_GRID_COVER_SIZE,
+                                    );
+                                    return self.fetch_single_album_cover(
+                                        album_id,
+                                        crate::state::catalog::ALBUM_GRID_COVER_SIZE,
+                                        url,
+                                    );
                                 }
                             }
                         }
@@ -2375,9 +2404,13 @@ impl Neap {
             }
             Message::StreamUrlResolved {
                 track,
+                generation,
                 start_position,
                 result,
             } => {
+                if generation != self.playback.active_generation {
+                    return Task::none();
+                }
                 if let Some(current) = self.playback.current_track() {
                     if current.id != track.id {
                         return Task::none();
@@ -2388,15 +2421,22 @@ impl Neap {
                     Ok(url) => {
                         let player = self.player.clone();
                         self.playback.current_position = start_position.unwrap_or(Duration::ZERO);
-                        let buffer_quality = match self.playback.quality_tier {
-                            api::TidalQualityTier::Low => audio::AudioBufferQuality::Low,
-                            api::TidalQualityTier::High => audio::AudioBufferQuality::Lossless,
-                            api::TidalQualityTier::Max => audio::AudioBufferQuality::HiRes,
-                        };
+                        let buffer_quality = to_audio_buffer_quality(effective_track_tier(
+                            &track,
+                            self.playback.quality_tier,
+                        ));
                         let duration_secs = Some(track.duration);
+                        let track_id = track.id;
                         tokio::spawn(async move {
                             let _ = player
-                                .play_stream(url, start_position, buffer_quality, duration_secs)
+                                .play_stream(
+                                    track_id,
+                                    generation,
+                                    url,
+                                    start_position,
+                                    buffer_quality,
+                                    duration_secs,
+                                )
                                 .await;
                         });
                         Task::none()
@@ -2408,6 +2448,68 @@ impl Neap {
                         Task::none()
                     }
                 }
+            }
+            Message::PreloadUrlResolved {
+                track,
+                generation,
+                quality,
+                is_repeat_once,
+                result,
+            } => {
+                let matches_pending = self.playback.preload.as_ref().is_some_and(|p| {
+                    p.generation == generation
+                        && p.track.id == track.id
+                        && p.is_repeat_once == is_repeat_once
+                });
+                if !matches_pending || !self.settings.gapless_playback {
+                    return Task::none();
+                }
+
+                match result {
+                    Ok(url) => {
+                        if let Some(ref mut p) = self.playback.preload {
+                            p.resolved_url = Some(url.clone());
+                        }
+                        let player = self.player.clone();
+                        let buffer_quality = to_audio_buffer_quality(quality);
+                        let duration_secs = Some(track.duration);
+                        let track_id = track.id;
+                        tokio::spawn(async move {
+                            let _ = player
+                                .preload_next(
+                                    track_id,
+                                    generation,
+                                    url,
+                                    buffer_quality,
+                                    duration_secs,
+                                )
+                                .await;
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Gapless preload URL resolution failed for track {}: {err}",
+                            track.id
+                        );
+                        self.playback.preload = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::PreloadCoverLoaded {
+                track_id,
+                generation,
+                decoded,
+            } => {
+                if let Some(ref mut p) = self.playback.preload {
+                    if p.generation == generation && p.track.id == track_id {
+                        if let Some((w, h, pixels)) = decoded {
+                            p.cover_handle =
+                                Some(iced::widget::image::Handle::from_rgba(w, h, pixels));
+                        }
+                    }
+                }
+                Task::none()
             }
             Message::ToggleQuality => {
                 let next_tier = self.playback.cycle_quality_tier();
@@ -2471,6 +2573,7 @@ impl Neap {
                     tokio::spawn(async move {
                         let _ = player.seek(pos).await;
                     });
+                    return self.reconcile_preload_after_seek(pos);
                 }
                 Task::none()
             }
@@ -2489,6 +2592,7 @@ impl Neap {
                     tokio::spawn(async move {
                         let _ = player.seek(pos).await;
                     });
+                    return self.reconcile_preload_after_seek(pos);
                 }
                 Task::none()
             }
@@ -2516,16 +2620,32 @@ impl Neap {
                 self.playback.queue.toggle_shuffle();
                 self.persist_settings(true);
                 self.persist_queue_async();
-                Task::none()
+                self.reconcile_preload()
             }
             Message::ToggleRepeat => {
                 self.playback.queue.cycle_repeat();
                 self.persist_settings(true);
                 self.persist_queue_async();
-                Task::none()
+                self.reconcile_preload()
             }
             Message::NextTrack => {
+                let prev_cover_url = self.playback.current_track().and_then(|t| t.cover_url(160));
                 if let Some(next_track) = self.playback.queue.advance_next(false).cloned() {
+                    let effective_tier =
+                        effective_track_tier(&next_track, self.playback.quality_tier);
+                    let can_promote = self.playback.preload.as_ref().is_some_and(|p| {
+                        p.audio_ready
+                            && !p.is_repeat_once
+                            && p.track.id == next_track.id
+                            && p.quality == effective_tier
+                            && p.resolved_url.is_some()
+                    });
+
+                    if can_promote {
+                        if let Some(p) = self.playback.preload.take() {
+                            return self.promote_preloaded_track(next_track, p, prev_cover_url);
+                        }
+                    }
                     return self.play_resolved_track(next_track);
                 }
                 Task::none()
@@ -2539,11 +2659,15 @@ impl Neap {
 
             // --- Audio Thread Events ---
             Message::AudioEventReceived(event) => match event {
-                AudioEvent::Position(pos) => {
-                    if !self.playback.is_seeking
+                AudioEvent::Position {
+                    generation,
+                    position,
+                } => {
+                    if generation == self.playback.active_generation
+                        && !self.playback.is_seeking
                         && self.playback.status != PlaybackStatus::Buffering
                     {
-                        self.playback.update_position(pos);
+                        self.playback.update_position(position);
                         let now = std::time::Instant::now();
                         let should_save = self
                             .last_position_save
@@ -2560,9 +2684,118 @@ impl Neap {
                     self.playback.status = status;
                     Task::none()
                 }
-                AudioEvent::TrackEnded => {
+                AudioEvent::ReadyForPreload { for_generation } => {
+                    if for_generation == self.playback.active_generation
+                        && self.settings.gapless_playback
+                    {
+                        self.playback.preload_window_open = true;
+                        return self.reconcile_preload();
+                    }
+                    Task::none()
+                }
+                AudioEvent::PreloadReady {
+                    track_id,
+                    generation,
+                } => {
+                    if let Some(ref mut p) = self.playback.preload {
+                        if p.generation == generation && p.track.id == track_id {
+                            p.audio_ready = true;
+                        }
+                    }
+                    Task::none()
+                }
+                AudioEvent::PreloadFailed {
+                    track_id,
+                    generation,
+                    reason,
+                } => {
+                    if self
+                        .playback
+                        .preload
+                        .as_ref()
+                        .is_some_and(|p| p.generation == generation && p.track.id == track_id)
+                    {
+                        tracing::warn!("Gapless preload failed for track {track_id}: {reason}");
+                        self.playback.preload = None;
+                    }
+                    Task::none()
+                }
+                AudioEvent::GaplessTransition {
+                    from_generation,
+                    to_generation,
+                    track_id,
+                } => {
+                    if from_generation != self.playback.active_generation {
+                        return Task::none();
+                    }
+                    let expected_next_matches = self
+                        .playback
+                        .queue
+                        .peek_next(true)
+                        .is_some_and(|t| t.id == track_id);
+                    if !expected_next_matches {
+                        tracing::warn!(
+                            "Gapless transition track {track_id} did not match queue head"
+                        );
+                        return Task::none();
+                    }
+
+                    let prev_cover_url =
+                        self.playback.current_track().and_then(|t| t.cover_url(160));
+                    let Some(next_track) = self.playback.queue.advance_next(true).cloned() else {
+                        return Task::none();
+                    };
+
+                    let preload_opt = self
+                        .playback
+                        .preload
+                        .take()
+                        .filter(|p| p.generation == to_generation && p.track.id == track_id);
+
+                    self.playback.active_generation = to_generation;
+                    self.playback.preload_window_open = false;
+                    self.playback.current_position = Duration::ZERO;
+                    self.playback.reset_position_throttle();
+                    self.playback.status = PlaybackStatus::Playing;
+                    self.catalog.clear_error();
+                    self.last_position_save = Some(std::time::Instant::now());
+                    self.persist_settings(true);
+                    self.persist_queue_async();
+
+                    let next_cover_url = next_track.cover_url(160);
+                    let cover_task =
+                        if let Some(preloaded_cover) = preload_opt.and_then(|p| p.cover_handle) {
+                            self.playback.cover_handle = Some(preloaded_cover);
+                            Task::none()
+                        } else if next_cover_url != prev_cover_url {
+                            self.playback.cover_handle = None;
+                            next_cover_url
+                                .map(|url| {
+                                    fetch_playback_cover_task(
+                                        self.client.http().clone(),
+                                        next_track.id,
+                                        url,
+                                    )
+                                })
+                                .unwrap_or_else(Task::none)
+                        } else {
+                            Task::none()
+                        };
+
+                    if self.catalog.is_queue_open {
+                        Task::batch([cover_task, self.sync_and_fetch_queue_covers()])
+                    } else {
+                        cover_task
+                    }
+                }
+                AudioEvent::TrackEnded { generation } => {
+                    if generation != self.playback.active_generation {
+                        return Task::none();
+                    }
                     self.playback.status = PlaybackStatus::Stopped;
                     self.playback.current_position = Duration::ZERO;
+                    self.playback.preload_window_open = false;
+                    self.playback.preload = None;
                     if let Some(next_track) = self.playback.queue.advance_next(true).cloned() {
                         return self.play_resolved_track(next_track);
                     }
@@ -2573,6 +2806,8 @@ impl Neap {
                 AudioEvent::Error(err) => {
                     self.catalog.set_error(err);
                     self.playback.status = PlaybackStatus::Stopped;
+                    self.playback.preload_window_open = false;
+                    self.playback.preload = None;
                     Task::none()
                 }
             },
@@ -2627,18 +2862,22 @@ impl Neap {
                 };
                 if removed {
                     self.persist_queue_async();
+                    return Task::batch([
+                        self.sync_and_fetch_queue_covers(),
+                        self.reconcile_preload(),
+                    ]);
                 }
                 self.sync_and_fetch_queue_covers()
             }
             Message::QueueClearManual => {
                 self.playback.queue.clear_manual();
                 self.persist_queue_async();
-                self.sync_and_fetch_queue_covers()
+                Task::batch([self.sync_and_fetch_queue_covers(), self.reconcile_preload()])
             }
             Message::QueueClearUpcoming => {
                 self.playback.queue.clear_upcoming();
                 self.persist_queue_async();
-                self.sync_and_fetch_queue_covers()
+                Task::batch([self.sync_and_fetch_queue_covers(), self.reconcile_preload()])
             }
             Message::QueueDragStart {
                 section,
@@ -2754,7 +2993,10 @@ impl Neap {
                             }
                         }
                         self.persist_queue_async();
-                        return self.sync_and_fetch_queue_covers();
+                        return Task::batch([
+                            self.sync_and_fetch_queue_covers(),
+                            self.reconcile_preload(),
+                        ]);
                     }
                 }
                 Task::none()
@@ -2802,10 +3044,11 @@ impl Neap {
                     self.play_resolved_track(track)
                 } else {
                     self.persist_queue_async();
+                    let preload_task = self.reconcile_preload();
                     if self.catalog.is_queue_open {
-                        self.sync_and_fetch_queue_covers()
+                        Task::batch([self.sync_and_fetch_queue_covers(), preload_task])
                     } else {
-                        Task::none()
+                        preload_task
                     }
                 }
             }
@@ -3011,8 +3254,13 @@ impl Neap {
         if !preserve_cover {
             self.playback.cover_handle = None;
         }
+        let generation = self.playback.allocate_generation();
+        self.playback.active_generation = generation;
+        self.playback.preload_window_open = false;
+        self.playback.preload = None;
         self.playback.status = PlaybackStatus::Buffering;
         self.playback.current_position = start_position.unwrap_or(Duration::ZERO);
+        self.playback.reset_position_throttle();
         self.catalog.clear_error();
         self.last_position_save = Some(std::time::Instant::now());
         self.persist_settings(true);
@@ -3026,12 +3274,7 @@ impl Neap {
             None
         };
 
-        let available_tiers = track.available_quality_tiers();
-        let effective_tier = if available_tiers.contains(&self.playback.quality_tier) {
-            self.playback.quality_tier
-        } else {
-            track.max_quality_tier()
-        };
+        let effective_tier = effective_track_tier(&track, self.playback.quality_tier);
         let effective_quality = effective_tier.to_api_quality();
 
         let stream_task = Task::perform(
@@ -3043,6 +3286,7 @@ impl Neap {
             },
             move |result| Message::StreamUrlResolved {
                 track: track.clone(),
+                generation,
                 start_position,
                 result,
             },
@@ -3055,6 +3299,186 @@ impl Neap {
         };
 
         Task::batch(vec![stream_task, cover_task])
+    }
+
+    fn cancel_preload_in_engine(&mut self) {
+        self.playback.preload = None;
+        let player = self.player.clone();
+        tokio::spawn(async move {
+            let _ = player.cancel_preload().await;
+        });
+    }
+
+    fn reconcile_preload_after_seek(&mut self, pos: Duration) -> Task<Message> {
+        let Some(track) = self.playback.current_track() else {
+            return Task::none();
+        };
+        let remaining = Duration::from_secs(track.duration).saturating_sub(pos);
+        let window = Duration::from_secs(audio::AudioBufferQuality::READ_AHEAD_SECS);
+        if remaining > window {
+            self.playback.preload_window_open = false;
+            return self.reconcile_preload();
+        }
+        Task::none()
+    }
+
+    /// Reconcile active gapless preload state against queue order, repeat/shuffle mode,
+    /// quality tier, and user gapless setting.
+    fn reconcile_preload(&mut self) -> Task<Message> {
+        if !self.settings.gapless_playback
+            || !self.playback.preload_window_open
+            || self.playback.status == PlaybackStatus::Stopped
+        {
+            if self.playback.preload.is_some() {
+                self.cancel_preload_in_engine();
+            }
+            return Task::none();
+        }
+
+        let is_repeat_once = self.playback.queue.repeat_mode() == crate::state::RepeatMode::Once;
+        let current_cover_url = self.playback.current_track().and_then(|t| t.cover_url(160));
+        let Some(next_track) = self.playback.queue.peek_next(true).cloned() else {
+            if self.playback.preload.is_some() {
+                self.cancel_preload_in_engine();
+            }
+            return Task::none();
+        };
+
+        let effective_tier = effective_track_tier(&next_track, self.playback.quality_tier);
+
+        // Keep existing preload if target track, quality, and repeat mode still match
+        if let Some(ref existing) = self.playback.preload {
+            if existing.track.id == next_track.id
+                && existing.quality == effective_tier
+                && existing.is_repeat_once == is_repeat_once
+            {
+                return Task::none();
+            }
+        }
+
+        // Target changed: allocate fresh preload generation and trigger preload
+        let preload_gen = self.playback.allocate_generation();
+        let next_cover_url = next_track.cover_url(160);
+        let inherited_cover = if next_cover_url.is_some() && next_cover_url == current_cover_url {
+            self.playback.cover_handle.clone()
+        } else {
+            None
+        };
+
+        self.playback.preload = Some(crate::state::playback::PreloadedTrackState {
+            track: next_track.clone(),
+            generation: preload_gen,
+            quality: effective_tier,
+            is_repeat_once,
+            resolved_url: None,
+            audio_ready: false,
+            cover_handle: inherited_cover.clone(),
+        });
+
+        let cover_task = if inherited_cover.is_none() {
+            next_cover_url
+                .map(|url| {
+                    fetch_preload_cover_task(
+                        self.client.http().clone(),
+                        next_track.id,
+                        preload_gen,
+                        url,
+                    )
+                })
+                .unwrap_or_else(Task::none)
+        } else {
+            Task::none()
+        };
+
+        if is_repeat_once {
+            let player = self.player.clone();
+            let track_id = next_track.id;
+            let buffer_quality = to_audio_buffer_quality(effective_tier);
+            let duration_secs = Some(next_track.duration);
+            tokio::spawn(async move {
+                let _ = player
+                    .preload_repeat_current(track_id, preload_gen, buffer_quality, duration_secs)
+                    .await;
+            });
+            return cover_task;
+        }
+
+        let client = self.client.clone();
+        let track_id = next_track.id;
+        let api_quality = effective_tier.to_api_quality();
+        let url_task = Task::perform(
+            async move {
+                client
+                    .get_stream_url(track_id, api_quality)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |result| Message::PreloadUrlResolved {
+                track: next_track.clone(),
+                generation: preload_gen,
+                quality: effective_tier,
+                is_repeat_once,
+                result,
+            },
+        );
+
+        Task::batch([url_task, cover_task])
+    }
+
+    fn promote_preloaded_track(
+        &mut self,
+        next_track: Track,
+        preloaded: crate::state::playback::PreloadedTrackState,
+        prev_cover_url: Option<String>,
+    ) -> Task<Message> {
+        self.playback.active_generation = preloaded.generation;
+        self.playback.preload_window_open = false;
+        self.playback.current_position = Duration::ZERO;
+        self.playback.reset_position_throttle();
+        self.playback.status = PlaybackStatus::Playing;
+        self.catalog.clear_error();
+        self.last_position_save = Some(std::time::Instant::now());
+        self.persist_settings(true);
+        self.persist_queue_async();
+
+        let fallback_url = preloaded.resolved_url.unwrap_or_default();
+        let buffer_quality = to_audio_buffer_quality(preloaded.quality);
+        let duration_secs = Some(next_track.duration);
+        let player = self.player.clone();
+        let track_id = next_track.id;
+        let expected_generation = preloaded.generation;
+        tokio::spawn(async move {
+            let _ = player
+                .promote_preloaded(
+                    track_id,
+                    expected_generation,
+                    fallback_url,
+                    buffer_quality,
+                    duration_secs,
+                )
+                .await;
+        });
+
+        let next_cover_url = next_track.cover_url(160);
+        let cover_task = if let Some(preloaded_cover) = preloaded.cover_handle {
+            self.playback.cover_handle = Some(preloaded_cover);
+            Task::none()
+        } else if next_cover_url != prev_cover_url {
+            self.playback.cover_handle = None;
+            next_cover_url
+                .map(|url| {
+                    fetch_playback_cover_task(self.client.http().clone(), next_track.id, url)
+                })
+                .unwrap_or_else(Task::none)
+        } else {
+            Task::none()
+        };
+
+        if self.catalog.is_queue_open {
+            Task::batch([cover_task, self.sync_and_fetch_queue_covers()])
+        } else {
+            cover_task
+        }
     }
 
     fn ensure_user_playlists_task(&mut self) -> Task<Message> {
@@ -3070,17 +3494,19 @@ impl Neap {
         self.persist_settings(true);
 
         if self.playback.status != PlaybackStatus::Stopped {
-            if let Some(track) = self.playback.current_track() {
+            if let Some(track) = self.playback.current_track().cloned() {
                 let track_id = track.id;
+                let generation = self.playback.allocate_generation();
+                self.playback.active_generation = generation;
+                self.playback.preload_window_open = false;
+                self.playback.preload = None;
+
                 let client = self.client.clone();
                 let player = self.player.clone();
                 let current_pos = self.playback.current_position;
-                let api_quality = tier.to_api_quality();
-                let buffer_quality = match tier {
-                    api::TidalQualityTier::Low => audio::AudioBufferQuality::Low,
-                    api::TidalQualityTier::High => audio::AudioBufferQuality::Lossless,
-                    api::TidalQualityTier::Max => audio::AudioBufferQuality::HiRes,
-                };
+                let effective_tier = effective_track_tier(&track, tier);
+                let api_quality = effective_tier.to_api_quality();
+                let buffer_quality = to_audio_buffer_quality(effective_tier);
                 let duration_secs = Some(track.duration);
                 self.playback.status = PlaybackStatus::Buffering;
 
@@ -3091,7 +3517,14 @@ impl Neap {
                             .await
                             .map_err(|e| e.to_string())?;
                         player
-                            .play_stream(url, Some(current_pos), buffer_quality, duration_secs)
+                            .play_stream(
+                                track_id,
+                                generation,
+                                url,
+                                Some(current_pos),
+                                buffer_quality,
+                                duration_secs,
+                            )
                             .await
                             .map_err(|e| e.to_string())?;
                         Ok(())
@@ -3385,12 +3818,19 @@ impl Neap {
         }
         let tasks: Vec<Task<Message>> = missing
             .into_iter()
-            .map(|(album_id, cover_url)| self.fetch_single_album_cover(album_id, cover_url))
+            .map(|(album_id, requested_size, cover_url)| {
+                self.fetch_single_album_cover(album_id, requested_size, cover_url)
+            })
             .collect();
         Task::batch(tasks)
     }
 
-    fn fetch_single_album_cover(&self, album_id: u64, cover_url: String) -> Task<Message> {
+    fn fetch_single_album_cover(
+        &self,
+        album_id: u64,
+        requested_size: u32,
+        cover_url: String,
+    ) -> Task<Message> {
         let needed_ids = Arc::clone(&self.catalog.shared_needed_album_ids);
         let sem = Arc::clone(&self.cover_semaphore);
         let http = self.client.http().clone();
@@ -3449,7 +3889,11 @@ impl Neap {
 
                 CoverLoadOutcome::Failed
             },
-            move |outcome| Message::AlbumCoverLoaded { album_id, outcome },
+            move |outcome| Message::AlbumCoverLoaded {
+                album_id,
+                requested_size,
+                outcome,
+            },
         )
     }
 
@@ -3597,7 +4041,9 @@ impl Neap {
 
         let tasks: Vec<Task<Message>> = missing
             .into_iter()
-            .map(|(album_id, cover_url)| self.fetch_single_album_cover(album_id, cover_url))
+            .map(|(album_id, requested_size, cover_url)| {
+                self.fetch_single_album_cover(album_id, requested_size, cover_url)
+            })
             .collect();
 
         Task::batch(tasks)
@@ -3636,17 +4082,23 @@ impl Neap {
             return Task::none();
         }
         self.catalog.update_shared_needed_album_ids();
-        let mut tasks = Vec::new();
-        for album in &self.catalog.artist_albums {
-            if !self.catalog.album_covers.contains_key(&album.id)
-                && !self.catalog.in_flight_covers.contains(&album.id)
-                && !self.catalog.failed_album_covers.contains(&album.id)
-            {
-                if let Some(url) = album.cover_url(320) {
-                    self.catalog.in_flight_covers.insert(album.id);
-                    tasks.push(self.fetch_single_album_cover(album.id, url));
-                }
-            }
+        let target_size = crate::state::catalog::ALBUM_GRID_COVER_SIZE;
+        let missing: Vec<(u64, String)> = self
+            .catalog
+            .artist_albums
+            .iter()
+            .filter_map(|album| {
+                self.catalog
+                    .needs_album_cover(album.id, target_size)
+                    .then(|| album.cover_url(target_size).map(|url| (album.id, url)))
+                    .flatten()
+            })
+            .collect();
+        let mut tasks = Vec::with_capacity(missing.len());
+        for (album_id, url) in missing {
+            self.catalog
+                .mark_album_cover_in_flight(album_id, target_size);
+            tasks.push(self.fetch_single_album_cover(album_id, target_size, url));
         }
         Task::batch(tasks)
     }
@@ -3734,8 +4186,8 @@ impl Neap {
             self.catalog.sync_visible_search_covers();
 
         let mut tasks = Vec::new();
-        for (id, url) in missing_albums {
-            tasks.push(self.fetch_single_album_cover(id, url));
+        for (id, requested_size, url) in missing_albums {
+            tasks.push(self.fetch_single_album_cover(id, requested_size, url));
         }
         for (id, url) in missing_artists {
             tasks.push(self.fetch_single_artist_cover(id, url));
@@ -3927,6 +4379,7 @@ impl Neap {
                         is_current_liked,
                         is_menu_open,
                         self.catalog.is_queue_open,
+                        self.catalog.window_width,
                     ),
                 ]
                 .width(Length::Fill)
@@ -4000,35 +4453,64 @@ impl Neap {
     }
 }
 
+fn effective_track_tier(track: &Track, preferred: api::TidalQualityTier) -> api::TidalQualityTier {
+    let available = track.available_quality_tiers();
+    if available.contains(&preferred) {
+        preferred
+    } else {
+        track.max_quality_tier()
+    }
+}
+
+fn to_audio_buffer_quality(tier: api::TidalQualityTier) -> audio::AudioBufferQuality {
+    match tier {
+        api::TidalQualityTier::Low => audio::AudioBufferQuality::Low,
+        api::TidalQualityTier::High => audio::AudioBufferQuality::Lossless,
+        api::TidalQualityTier::Max => audio::AudioBufferQuality::HiRes,
+    }
+}
+
+async fn fetch_playback_cover_rgba(
+    http: reqwest::Client,
+    cover_url: String,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let res = http.get(&cover_url).send().await.ok()?;
+    let bytes = res.bytes().await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        image::load_from_memory(&bytes).ok().map(|img| {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            (w, h, rgba.into_raw())
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 fn fetch_playback_cover_task(
     http: reqwest::Client,
     track_id: u64,
     cover_url: String,
 ) -> Task<Message> {
-    Task::perform(
-        async move {
-            match http.get(&cover_url).send().await {
-                Ok(res) => {
-                    if let Ok(bytes) = res.bytes().await {
-                        tokio::task::spawn_blocking(move || {
-                            image::load_from_memory(&bytes).ok().map(|img| {
-                                let rgba = img.to_rgba8();
-                                let (w, h) = rgba.dimensions();
-                                (w, h, rgba.into_raw())
-                            })
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                    } else {
-                        None
-                    }
-                }
-                Err(_) => None,
-            }
-        },
-        move |decoded| Message::CoverImageLoaded { track_id, decoded },
-    )
+    Task::perform(fetch_playback_cover_rgba(http, cover_url), move |decoded| {
+        Message::CoverImageLoaded { track_id, decoded }
+    })
+}
+
+fn fetch_preload_cover_task(
+    http: reqwest::Client,
+    track_id: u64,
+    generation: u64,
+    cover_url: String,
+) -> Task<Message> {
+    Task::perform(fetch_playback_cover_rgba(http, cover_url), move |decoded| {
+        Message::PreloadCoverLoaded {
+            track_id,
+            generation,
+            decoded,
+        }
+    })
 }
 
 /// Formats the current UTC system time as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`)

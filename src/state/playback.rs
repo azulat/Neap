@@ -7,6 +7,17 @@ use std::time::Duration;
 
 use super::queue::PlaybackQueue;
 
+#[derive(Debug, Clone)]
+pub struct PreloadedTrackState {
+    pub track: Track,
+    pub generation: u64,
+    pub quality: TidalQualityTier,
+    pub is_repeat_once: bool,
+    pub resolved_url: Option<String>,
+    pub audio_ready: bool,
+    pub cover_handle: Option<image::Handle>,
+}
+
 #[derive(Debug)]
 pub struct PlaybackState {
     pub status: PlaybackStatus,
@@ -17,6 +28,10 @@ pub struct PlaybackState {
     pub cover_handle: Option<image::Handle>,
     pub queue: PlaybackQueue,
     pub is_seeking: bool,
+    pub active_generation: u64,
+    generation_counter: u64,
+    pub preload_window_open: bool,
+    pub preload: Option<PreloadedTrackState>,
     last_position_update: Option<std::time::Instant>,
 }
 
@@ -37,8 +52,22 @@ impl PlaybackState {
             cover_handle: None,
             queue: PlaybackQueue::new(),
             is_seeking: false,
+            active_generation: 0,
+            generation_counter: 0,
+            preload_window_open: false,
+            preload: None,
             last_position_update: None,
         }
+    }
+
+    /// Allocate a monotonically increasing generation ID shared across active plays and preloads.
+    pub fn allocate_generation(&mut self) -> u64 {
+        self.generation_counter += 1;
+        self.generation_counter
+    }
+
+    pub fn reset_position_throttle(&mut self) {
+        self.last_position_update = None;
     }
 
     pub fn current_track(&self) -> Option<&Track> {

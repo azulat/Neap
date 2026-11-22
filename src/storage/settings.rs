@@ -85,6 +85,9 @@ pub struct UserSettings {
 
     #[serde(default = "default_true")]
     pub smooth_scrolling: bool,
+
+    #[serde(default = "default_true")]
+    pub gapless_playback: bool,
 }
 
 impl Default for UserSettings {
@@ -106,6 +109,7 @@ impl Default for UserSettings {
             last_position_ms: 0,
             restore_playback_on_launch: true,
             smooth_scrolling: true,
+            gapless_playback: true,
         }
     }
 }
@@ -188,6 +192,7 @@ mod tests {
         assert_eq!(s.last_position_ms, 0);
         assert!(s.restore_playback_on_launch);
         assert!(s.smooth_scrolling);
+        assert!(s.gapless_playback);
     }
 
     #[test]
@@ -214,6 +219,7 @@ mod tests {
             last_position_ms: 73_500,
             restore_playback_on_launch: false,
             smooth_scrolling: false,
+            gapless_playback: false,
             ..Default::default()
         };
 
@@ -237,5 +243,6 @@ mod tests {
         assert_eq!(s.last_position_ms, 0);
         assert!(s.restore_playback_on_launch);
         assert!(s.smooth_scrolling);
+        assert!(s.gapless_playback);
     }
 }

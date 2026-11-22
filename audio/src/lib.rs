@@ -1739,16 +1739,12 @@ mod tests {
         let cursor = std::io::Cursor::new(wav_data);
         let source = SymphoniaSource::new(cursor, Some("wav")).unwrap();
 
-        let (_stream, stream_handle) = OutputStream::try_default().unwrap();
-        let sink = Sink::try_new(&stream_handle).unwrap();
-        sink.append(source);
-        sink.play();
+        assert_eq!(source.channels(), 1);
+        assert_eq!(source.sample_rate(), 44100);
 
-        let start = std::time::Instant::now();
-        while sink.get_pos().as_millis() == 0 && start.elapsed() < Duration::from_millis(600) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(sink.get_pos().as_millis() > 0);
+        let samples: Vec<i16> = source.collect();
+        assert_eq!(samples.len(), 5 * 44100);
+        assert!(samples.iter().any(|&s| s.abs() > 1000));
     }
 
     #[test]
@@ -1764,7 +1760,7 @@ mod tests {
         let dl_handle = std::thread::spawn(move || {
             let mut offset = 10 * 1024;
             while offset < wav_clone.len() {
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(2));
                 let next = (offset + 16 * 1024).min(wav_clone.len());
                 writer_clone.append(&wav_clone[offset..next]);
                 offset = next;
@@ -1773,14 +1769,11 @@ mod tests {
         });
 
         let source = SymphoniaSource::new(reader, Some("wav")).unwrap();
-        let (_stream, stream_handle) = OutputStream::try_default().unwrap();
-        let sink = Sink::try_new(&stream_handle).unwrap();
-        sink.append(source);
-        sink.play();
-
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(sink.get_pos().as_millis() > 0);
+        let samples: Vec<i16> = source.collect();
         dl_handle.join().unwrap();
+
+        assert_eq!(samples.len(), 5 * 44100);
+        assert!(samples.iter().any(|&s| s.abs() > 1000));
     }
 
     #[test]
@@ -1792,21 +1785,12 @@ mod tests {
         let seek_target = Duration::from_secs(3);
         assert!(source.try_seek(seek_target).is_ok());
 
-        let (_stream, stream_handle) = OutputStream::try_default().unwrap();
-        let sink = Sink::try_new(&stream_handle).unwrap();
-        sink.append(source);
-        sink.play();
-
-        let start = std::time::Instant::now();
-        while sink.get_pos().as_millis() == 0 && start.elapsed() < Duration::from_millis(600) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let sink_pos = sink.get_pos();
-        assert!(sink_pos.as_millis() > 0);
-
-        let total_pos = seek_target + sink_pos;
-        assert!(total_pos >= Duration::from_secs(3));
-        assert!(total_pos < Duration::from_secs(4));
+        let remaining_samples: Vec<i16> = source.collect();
+        let remaining_secs = remaining_samples.len() as f64 / 44100.0;
+        assert!(
+            (2.8..=3.2).contains(&remaining_secs),
+            "expected ~3.0s remaining after seeking to 3s of a 6s WAV, got {remaining_secs:.3}s"
+        );
     }
 
     #[test]

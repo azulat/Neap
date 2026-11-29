@@ -88,6 +88,10 @@ pub struct UserSettings {
 
     #[serde(default = "default_true")]
     pub gapless_playback: bool,
+
+    /// Preferred OS audio output device ID (`None` = follow System Default).
+    #[serde(default)]
+    pub audio_output_device: Option<String>,
 }
 
 impl Default for UserSettings {
@@ -110,6 +114,7 @@ impl Default for UserSettings {
             restore_playback_on_launch: true,
             smooth_scrolling: true,
             gapless_playback: true,
+            audio_output_device: None,
         }
     }
 }
@@ -193,6 +198,7 @@ mod tests {
         assert!(s.restore_playback_on_launch);
         assert!(s.smooth_scrolling);
         assert!(s.gapless_playback);
+        assert_eq!(s.audio_output_device, None);
     }
 
     #[test]
@@ -220,6 +226,7 @@ mod tests {
             restore_playback_on_launch: false,
             smooth_scrolling: false,
             gapless_playback: false,
+            audio_output_device: Some("USB Audio DAC".into()),
             ..Default::default()
         };
 

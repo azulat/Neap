@@ -82,6 +82,7 @@ pub enum Message {
     ToggleGaplessPlayback,
     ToggleRestorePlaybackOnLaunch,
     ToggleSmoothScrolling,
+    SelectAudioOutputDevice(Option<String>),
     ClearImageCache,
     ResetWindowGeometry,
 

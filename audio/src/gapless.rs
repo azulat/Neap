@@ -8,7 +8,7 @@
 use crate::SymphoniaSource;
 use rodio::source::SeekError;
 use rodio::Source;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -21,6 +21,31 @@ pub struct PreparedTrack {
     pub track_id: u64,
     pub generation: u64,
     pub source: SymphoniaSource,
+    pub is_promoted: Option<Arc<AtomicBool>>,
+    pub promote_notify: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl PreparedTrack {
+    /// Create a prepared track without preload promotion hooks.
+    pub fn new(track_id: u64, generation: u64, source: SymphoniaSource) -> Self {
+        Self {
+            track_id,
+            generation,
+            source,
+            is_promoted: None,
+            promote_notify: None,
+        }
+    }
+
+    /// Mark a preloaded track as promoted to active playback and wake its download loop.
+    pub fn mark_promoted(&self) {
+        if let Some(ref flag) = self.is_promoted {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(ref notify) = self.promote_notify {
+            notify.notify_one();
+        }
+    }
 }
 
 /// Internal event emitted from the real-time audio thread on track boundary transitions.
@@ -125,6 +150,7 @@ impl GaplessSource {
             return false;
         };
         drop(slot);
+        next.mark_promoted();
 
         let from_generation = self.current.generation;
         let to_generation = next.generation;

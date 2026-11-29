@@ -32,6 +32,9 @@ pub struct PlaybackState {
     generation_counter: u64,
     pub preload_window_open: bool,
     pub preload: Option<PreloadedTrackState>,
+    pub available_output_devices: Vec<audio::AudioOutputDevice>,
+    pub default_output_device_name: Option<String>,
+    pub active_output_device: Option<audio::ActiveOutputInfo>,
     last_position_update: Option<std::time::Instant>,
 }
 
@@ -56,6 +59,9 @@ impl PlaybackState {
             generation_counter: 0,
             preload_window_open: false,
             preload: None,
+            available_output_devices: Vec::new(),
+            default_output_device_name: None,
+            active_output_device: None,
             last_position_update: None,
         }
     }

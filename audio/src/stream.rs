@@ -410,8 +410,8 @@ impl Read for StreamReader {
                     return Err(std::io::Error::other(err.clone()));
                 }
                 // If pos was drained or skipped behind window_offset, request range seek backwards
-                // as long as a writer is still alive to serve it.
-                if pos < guard.window_offset && guard.active_writers > 0 {
+                // as long as a writer is still alive to serve it and Range requests are supported.
+                if pos < guard.window_offset && guard.active_writers > 0 && guard.range_supported {
                     if guard.range_supported
                         && guard.seek_request.is_none()
                         && guard.in_flight_seek != Some(pos)

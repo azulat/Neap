@@ -5,16 +5,28 @@
 
 use api::TidalQualityTier;
 use iced::widget::{
-    button, column, container, horizontal_space, row, scrollable, text, vertical_space,
+    button, column, container, horizontal_space, pick_list, row, scrollable, text, vertical_space,
 };
 use iced::{Alignment, Color, Element, Length, Padding};
 
 use crate::message::Message;
 use crate::pointer::with_pointer;
-use crate::state::{AuthState, SettingsTab};
+use crate::state::{AuthState, PlaybackState, SettingsTab};
 use crate::storage::{StoragePaths, UserSettings};
 use crate::theme;
 use crate::views::collection::view_section_container;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AudioOutputOption {
+    id: Option<String>,
+    label: String,
+}
+
+impl std::fmt::Display for AudioOutputOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
 
 fn settings_tab_item<'a>(tab: SettingsTab, current_tab: SettingsTab) -> Element<'a, Message> {
     let is_active = tab == current_tab;
@@ -204,6 +216,7 @@ fn quality_option_card<'a>(
 fn view_streaming_tab<'a>(
     active_quality: TidalQualityTier,
     settings: &'a UserSettings,
+    playback: &'a PlaybackState,
 ) -> Element<'a, Message> {
     let quality_list = column![
         quality_option_card(TidalQualityTier::Max, active_quality),
@@ -220,6 +233,79 @@ fn view_streaming_tab<'a>(
                 "Preferred Tidal streaming tier. Syncs with the playback bar and hot-swaps active streams.",
             ),
             quality_list,
+        ]
+        .spacing(14)
+        .width(Length::Fill),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(theme::settings_card_container);
+
+    let default_label = match playback.default_output_device_name.as_deref() {
+        Some(name) if !name.is_empty() => format!("System default ({name})"),
+        _ => "System default".to_string(),
+    };
+
+    let mut output_options = Vec::with_capacity(playback.available_output_devices.len() + 1);
+    output_options.push(AudioOutputOption {
+        id: None,
+        label: default_label,
+    });
+    for dev in &playback.available_output_devices {
+        output_options.push(AudioOutputOption {
+            id: Some(dev.id.clone()),
+            label: dev.display_name.clone(),
+        });
+    }
+
+    let selected_output = match settings.audio_output_device.as_deref() {
+        None => Some(output_options[0].clone()),
+        Some(pref_id) => {
+            if let Some(found) = output_options
+                .iter()
+                .find(|opt| opt.id.as_deref() == Some(pref_id))
+            {
+                Some(found.clone())
+            } else if let Some(ref active) = playback.active_output_device {
+                // Preferred device is disconnected; reflect the currently active fallback output.
+                output_options
+                    .iter()
+                    .find(|opt| opt.id.as_deref() == Some(active.device_id.as_str()))
+                    .cloned()
+                    .or_else(|| {
+                        if active.device_id == "default" {
+                            Some(output_options[0].clone())
+                        } else {
+                            Some(AudioOutputOption {
+                                id: Some(active.device_id.clone()),
+                                label: active.display_name.clone(),
+                            })
+                        }
+                    })
+            } else {
+                None
+            }
+        }
+    };
+
+    let output_picker = with_pointer(
+        pick_list(output_options, selected_output, |opt| {
+            Message::SelectAudioOutputDevice(opt.id)
+        })
+        .placeholder("No output devices available")
+        .width(Length::Fill)
+        .padding([7, 12])
+        .text_size(11)
+        .font(theme::FONT_MONO)
+        .text_shaping(iced::widget::text::Shaping::Advanced)
+        .style(theme::settings_pick_list)
+        .menu_style(theme::settings_pick_list_menu),
+    );
+
+    let output_section = container(
+        column![
+            section_heading("Audio output", "Select the playback output device."),
+            output_picker,
         ]
         .spacing(14)
         .width(Length::Fill),
@@ -248,7 +334,7 @@ fn view_streaming_tab<'a>(
     .width(Length::Fill)
     .style(theme::settings_card_container);
 
-    column![quality_section, playback_section]
+    column![quality_section, output_section, playback_section]
         .spacing(16)
         .max_width(760.0)
         .width(Length::Fill)
@@ -485,13 +571,13 @@ fn view_about_tab<'a>() -> Element<'a, Message> {
 pub fn view_settings<'a>(
     active_tab: SettingsTab,
     settings: &'a UserSettings,
-    active_quality: api::TidalQualityTier,
+    playback: &'a PlaybackState,
     auth_state: &'a AuthState,
 ) -> Element<'a, Message> {
     let nav_bar = view_settings_nav(active_tab);
 
     let body: Element<'a, Message> = match active_tab {
-        SettingsTab::Streaming => view_streaming_tab(active_quality, settings),
+        SettingsTab::Streaming => view_streaming_tab(playback.quality_tier, settings, playback),
         SettingsTab::General => view_general_tab(settings),
         SettingsTab::Account => view_account_tab(auth_state),
         SettingsTab::About => view_about_tab(),

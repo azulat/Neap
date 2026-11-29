@@ -5,7 +5,8 @@
 //! and electric cyan accent highlights.
 
 use iced::border::Border;
-use iced::widget::{button, container, scrollable, slider, text_input};
+use iced::overlay::menu;
+use iced::widget::{button, container, pick_list, scrollable, slider, text_input};
 use iced::{Background, Color, Font, Shadow, Vector};
 
 pub const FONT_MONO: Font = Font::with_name("WenQuanYi Micro Hei Mono");
@@ -650,17 +651,12 @@ pub fn table_header_button(
     }
 }
 
-/// Clickable album cover art button (matches `cover_placeholder` at rest, highlights border to Studio Teal on hover).
-pub fn cover_link_button(_theme: &iced::Theme, status: button::Status) -> button::Style {
-    let border_color = match status {
-        button::Status::Hovered => COLOR_ACCENT_TEAL,
-        button::Status::Pressed => COLOR_ACCENT_TEAL_PRESSED,
-        _ => COLOR_BORDER_MEDIUM,
-    };
+/// Clickable album cover art button (matches `cover_placeholder` with no hover highlight).
+pub fn cover_link_button(_theme: &iced::Theme, _status: button::Status) -> button::Style {
     button::Style {
         background: Some(Background::Color(COLOR_SURFACE_CARD)),
         border: Border {
-            color: border_color,
+            color: COLOR_BORDER_MEDIUM,
             width: 1.0,
             radius: 0.0.into(),
         },
@@ -1423,6 +1419,42 @@ pub fn settings_toggle_button(
             },
             ..Default::default()
         }
+    }
+}
+
+/// Technical Brutalist dropdown selector trigger for Settings.
+pub fn settings_pick_list(_theme: &iced::Theme, status: pick_list::Status) -> pick_list::Style {
+    let (bg, border_color) = match status {
+        pick_list::Status::Hovered => (COLOR_SURFACE_HOVER, Color::from_rgb(0.24, 0.24, 0.24)),
+        pick_list::Status::Opened => (COLOR_SURFACE_HOVER, COLOR_ACCENT_TEAL),
+        pick_list::Status::Active => (COLOR_SURFACE_PANEL, COLOR_BORDER_MEDIUM),
+    };
+
+    pick_list::Style {
+        text_color: COLOR_TEXT_PRIMARY,
+        placeholder_color: COLOR_TEXT_MUTED,
+        handle_color: COLOR_ACCENT_TEAL,
+        background: Background::Color(bg),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+    }
+}
+
+/// Technical Brutalist dropdown popup menu for Settings `pick_list`.
+pub fn settings_pick_list_menu(_theme: &iced::Theme) -> menu::Style {
+    menu::Style {
+        background: Background::Color(Color::from_rgb(0.07, 0.07, 0.07)),
+        border: Border {
+            color: Color::from_rgb(0.18, 0.18, 0.18),
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        text_color: COLOR_TEXT_SECONDARY,
+        selected_text_color: COLOR_ACCENT_TEAL,
+        selected_background: Background::Color(COLOR_BADGE_BG),
     }
 }
 

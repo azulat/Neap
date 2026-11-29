@@ -42,11 +42,13 @@ pub struct Neap {
 impl Neap {
     pub fn new() -> (Self, Task<Message>) {
         let client = TidalClient::with_default_config();
-        let (player, event_rx) =
-            AudioPlayer::spawn().expect("Failed to initialize audio subsystem");
+        let settings = crate::storage::UserSettings::load_or_default();
+        let initial_output =
+            audio::OutputDeviceSelection::from_option(settings.audio_output_device.clone());
+        let (player, event_rx) = AudioPlayer::spawn_with_output(initial_output)
+            .expect("Failed to initialize audio subsystem");
         let (os_media_tx, os_media_rx) = mpsc::unbounded_channel();
 
-        let settings = crate::storage::UserSettings::load_or_default();
         views::smooth_scroll::set_smooth_scrolling_enabled(settings.smooth_scrolling);
 
         let mut playback = PlaybackState::new();
@@ -599,6 +601,16 @@ impl Neap {
                 self.settings.smooth_scrolling = !self.settings.smooth_scrolling;
                 views::smooth_scroll::set_smooth_scrolling_enabled(self.settings.smooth_scrolling);
                 self.persist_settings(true);
+                Task::none()
+            }
+            Message::SelectAudioOutputDevice(device_id) => {
+                self.settings.audio_output_device = device_id.clone();
+                self.persist_settings(true);
+                let player = self.player.clone();
+                let selection = audio::OutputDeviceSelection::from_option(device_id);
+                tokio::spawn(async move {
+                    let _ = player.set_output_device(selection).await;
+                });
                 Task::none()
             }
             Message::ClearImageCache => {
@@ -2596,28 +2608,20 @@ impl Neap {
                 let player = self.player.clone();
                 match self.playback.status {
                     PlaybackStatus::Playing => {
+                        self.playback.status = PlaybackStatus::Paused;
+                        self.sync_os_media(false, true);
                         self.persist_settings(true);
-                        Task::perform(
-                            async move {
-                                let _ = player.pause().await;
-                            },
-                            |_| {
-                                Message::AudioEventReceived(AudioEvent::StateChanged(
-                                    PlaybackStatus::Paused,
-                                ))
-                            },
-                        )
+                        tokio::spawn(async move {
+                            let _ = player.pause().await;
+                        });
+                        Task::none()
                     }
-                    PlaybackStatus::Paused => Task::perform(
-                        async move {
+                    PlaybackStatus::Paused => {
+                        tokio::spawn(async move {
                             let _ = player.resume().await;
-                        },
-                        |_| {
-                            Message::AudioEventReceived(AudioEvent::StateChanged(
-                                PlaybackStatus::Playing,
-                            ))
-                        },
-                    ),
+                        });
+                        Task::none()
+                    }
                     PlaybackStatus::Stopped => {
                         if let Some(track) = self.playback.current_track().cloned() {
                             let saved_pos = self.playback.current_position;
@@ -2881,6 +2885,32 @@ impl Neap {
                     self.sync_os_media(false, true);
                     self.persist_settings(true);
                     self.persist_queue_async();
+                    Task::none()
+                }
+                AudioEvent::OutputDevicesUpdated {
+                    devices,
+                    default_device_name,
+                    active,
+                } => {
+                    self.playback.available_output_devices = devices;
+                    self.playback.default_output_device_name = default_device_name;
+                    self.playback.active_output_device = active;
+                    Task::none()
+                }
+                AudioEvent::OutputDeviceDisconnected { paused } => {
+                    if paused {
+                        self.playback.status = PlaybackStatus::Paused;
+                        self.sync_os_media(false, true);
+                        self.persist_settings(true);
+                    }
+                    Task::none()
+                }
+                AudioEvent::ResumeNeedsUrlReload { track_id, position } => {
+                    if let Some(track) = self.playback.current_track().cloned() {
+                        if track.id == track_id {
+                            return self.start_track_stream(track, Some(position), true);
+                        }
+                    }
                     Task::none()
                 }
                 AudioEvent::Error(err) => {
@@ -4676,7 +4706,7 @@ impl Neap {
                         NavTab::Settings => views::view_settings(
                             self.catalog.settings_tab,
                             &self.settings,
-                            self.playback.quality_tier,
+                            &self.playback,
                             &self.auth,
                         ),
                     }

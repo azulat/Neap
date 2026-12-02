@@ -6,15 +6,21 @@
 //! the audio coordinator thread.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Sample as CpalSample, SampleFormat, SupportedStreamConfig};
-use rodio::dynamic_mixer::{self, DynamicMixerController};
+use cpal::{FromSample, Sample as CpalSample, SampleFormat, SupportedStreamConfig};
+use rodio::dynamic_mixer::{self, DynamicMixer, DynamicMixerController};
 use rodio::Sink;
+use rtrb::{Consumer, Producer, RingBuffer};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
+
+const RING_BUFFER_DURATION_MS: usize = 300;
+const UNDERRUN_REFILL_MS: usize = 25;
+const FADE_FRAMES: usize = 64;
 
 /// User preference for selecting an OS audio output device.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -302,13 +308,79 @@ pub fn evaluate_monitor_action(
     MonitorAction::None
 }
 
+/// Shared lock-free control block between `ManagedOutputStream`, the render producer thread,
+/// and the real-time CPAL audio callback.
+struct AudioRingControl {
+    target_volume_bits: AtomicU32,
+    paused_or_muted: AtomicBool,
+    producer_active: AtomicBool,
+    flush_epoch: AtomicU64,
+    produced_samples: AtomicU64,
+    consumed_samples: AtomicU64,
+    underrun_count: AtomicU64,
+    shutdown: AtomicBool,
+}
+
+impl AudioRingControl {
+    fn new() -> Self {
+        Self {
+            target_volume_bits: AtomicU32::new(1.0f32.to_bits()),
+            paused_or_muted: AtomicBool::new(true),
+            producer_active: AtomicBool::new(false),
+            flush_epoch: AtomicU64::new(0),
+            produced_samples: AtomicU64::new(0),
+            consumed_samples: AtomicU64::new(0),
+            underrun_count: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Lightweight cloneable handle for controlling ring buffer playback state from async tasks.
+#[derive(Clone)]
+pub struct OutputPlaybackControl {
+    control: Arc<AudioRingControl>,
+    render_thread: std::thread::Thread,
+}
+
+impl OutputPlaybackControl {
+    /// Pause or resume consumption of decoded samples in the real-time callback.
+    pub fn set_paused(&self, paused: bool) {
+        self.control
+            .paused_or_muted
+            .store(paused, Ordering::Release);
+    }
+
+    /// Enable or disable the background render producer thread and wake it immediately.
+    pub fn set_playback_active(&self, active: bool) {
+        self.control
+            .producer_active
+            .store(active, Ordering::Release);
+        if active {
+            self.render_thread.unpark();
+        }
+    }
+}
+
 /// Active output stream controller whose underlying `!Send` `cpal::Stream` lives on a dedicated
-/// owner thread so teardown never blocks the audio runtime even on stalled drivers.
+/// owner thread so teardown never blocks the audio coordinator thread.
 pub struct ManagedOutputStream {
     pub info: ActiveOutputInfo,
     mixer: Arc<DynamicMixerController<f32>>,
     callback_ticks: Arc<AtomicU64>,
+    control: Arc<AudioRingControl>,
+    render_thread: Option<std::thread::JoinHandle<()>>,
     _shutdown_tx: std_mpsc::Sender<()>,
+}
+
+impl Drop for ManagedOutputStream {
+    fn drop(&mut self) {
+        self.control.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.render_thread.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+    }
 }
 
 impl ManagedOutputStream {
@@ -332,6 +404,8 @@ impl ManagedOutputStream {
                             info: opened.info,
                             mixer: opened.mixer,
                             callback_ticks: opened.callback_ticks,
+                            control: opened.control,
+                            render_thread: opened.render_thread,
                         };
                         if ready_tx.send(Ok(init)).is_ok() {
                             // Keep cpal::Stream alive until ManagedOutputStream is dropped.
@@ -354,6 +428,8 @@ impl ManagedOutputStream {
             info: init.info,
             mixer: init.mixer,
             callback_ticks: init.callback_ticks,
+            control: init.control,
+            render_thread: Some(init.render_thread),
             _shutdown_tx: shutdown_tx,
         })
     }
@@ -369,18 +445,87 @@ impl ManagedOutputStream {
     pub fn callback_ticks(&self) -> u64 {
         self.callback_ticks.load(Ordering::Relaxed)
     }
+
+    /// Update the output gain applied smoothly in the real-time CPAL callback.
+    pub fn set_volume(&self, volume: f32) {
+        self.control
+            .target_volume_bits
+            .store(volume.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Pause or resume consumption of decoded samples in the real-time callback.
+    pub fn set_paused(&self, paused: bool) {
+        self.control
+            .paused_or_muted
+            .store(paused, Ordering::Release);
+    }
+
+    /// Enable or disable the background render producer thread and wake it immediately.
+    pub fn set_playback_active(&self, active: bool) {
+        self.control
+            .producer_active
+            .store(active, Ordering::Release);
+        if active {
+            if let Some(ref handle) = self.render_thread {
+                handle.thread().unpark();
+            }
+        }
+    }
+
+    /// Discard any buffered PCM samples in O(1) (used on stop, seek, or track switch).
+    pub fn flush(&self) {
+        self.control.flush_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Number of decoded PCM samples currently queued in the lock-free ring buffer.
+    pub fn buffered_samples(&self) -> usize {
+        let produced = self.control.produced_samples.load(Ordering::Acquire);
+        let consumed = self.control.consumed_samples.load(Ordering::Acquire);
+        produced.saturating_sub(consumed) as usize
+    }
+
+    /// Duration of decoded PCM audio currently buffered ahead of the OS output callback.
+    pub fn buffered_duration(&self) -> Duration {
+        let samples_per_sec =
+            (self.info.sample_rate as u64).saturating_mul(self.info.channels as u64);
+        if samples_per_sec == 0 {
+            return Duration::ZERO;
+        }
+        let samples = self.buffered_samples() as u64;
+        let secs = samples / samples_per_sec;
+        let rem = samples % samples_per_sec;
+        let nanos = (rem as u128 * 1_000_000_000) / samples_per_sec as u128;
+        Duration::new(secs, nanos as u32)
+    }
+
+    /// Atomically take and reset the count of real-time callback underruns since last check.
+    pub fn take_underrun_count(&self) -> u64 {
+        self.control.underrun_count.swap(0, Ordering::AcqRel)
+    }
+
+    /// Return a cloneable handle for controlling ring buffer playback from spawned tasks.
+    pub fn playback_control(&self) -> Option<OutputPlaybackControl> {
+        self.render_thread.as_ref().map(|h| OutputPlaybackControl {
+            control: self.control.clone(),
+            render_thread: h.thread().clone(),
+        })
+    }
 }
 
 struct OwnerThreadInit {
     info: ActiveOutputInfo,
     mixer: Arc<DynamicMixerController<f32>>,
     callback_ticks: Arc<AtomicU64>,
+    control: Arc<AudioRingControl>,
+    render_thread: std::thread::JoinHandle<()>,
 }
 
 struct OpenedCpalDevice {
     info: ActiveOutputInfo,
     mixer: Arc<DynamicMixerController<f32>>,
     callback_ticks: Arc<AtomicU64>,
+    control: Arc<AudioRingControl>,
+    render_thread: std::thread::JoinHandle<()>,
     stream: cpal::Stream,
 }
 
@@ -527,6 +672,190 @@ fn supported_fallback_configs(device: &cpal::Device) -> Vec<SupportedStreamConfi
     out
 }
 
+struct CallbackState {
+    consumer: Consumer<f32>,
+    control: Arc<AudioRingControl>,
+    channels: usize,
+    last_epoch: u64,
+    current_gain: f32,
+    gain_step: f32,
+    refill_threshold: usize,
+    underrun_recovering: bool,
+    starting_up: bool,
+}
+
+impl CallbackState {
+    fn new(
+        consumer: Consumer<f32>,
+        control: Arc<AudioRingControl>,
+        channels: u16,
+        refill_threshold: usize,
+    ) -> Self {
+        let ch = (channels as usize).max(1);
+        let fade_samples = (FADE_FRAMES * ch).max(64) as f32;
+        Self {
+            consumer,
+            control,
+            channels: ch,
+            last_epoch: 0,
+            current_gain: 0.0,
+            gain_step: 1.0 / fade_samples,
+            refill_threshold,
+            underrun_recovering: false,
+            starting_up: true,
+        }
+    }
+
+    #[inline]
+    fn step_gain_val(current_gain: &mut f32, gain_step: f32, target: f32) -> f32 {
+        let diff = target - *current_gain;
+        if diff.abs() <= gain_step {
+            *current_gain = target;
+        } else if diff > 0.0 {
+            *current_gain += gain_step;
+        } else {
+            *current_gain -= gain_step;
+        }
+        *current_gain
+    }
+
+    fn drain_consumer_all(&mut self) {
+        let avail = self.consumer.slots();
+        if avail > 0 {
+            if let Ok(chunk) = self.consumer.read_chunk(avail) {
+                chunk.commit_all();
+                self.control
+                    .consumed_samples
+                    .fetch_add(avail as u64, Ordering::Release);
+            }
+        }
+    }
+
+    fn fill_output<T: CpalSample + FromSample<f32>>(&mut self, data: &mut [T], silence: T) {
+        let epoch = self.control.flush_epoch.load(Ordering::Acquire);
+        if epoch != self.last_epoch {
+            self.last_epoch = epoch;
+            self.drain_consumer_all();
+            self.underrun_recovering = false;
+            self.starting_up = true;
+            self.current_gain = 0.0;
+        }
+
+        let paused = self.control.paused_or_muted.load(Ordering::Acquire);
+        if paused {
+            let mut written = 0;
+            if self.current_gain > 0.0 {
+                let avail = self.consumer.slots();
+                let to_fade = (data.len().min(avail) / self.channels) * self.channels;
+                if to_fade > 0 {
+                    if let Ok(chunk) = self.consumer.read_chunk(to_fade) {
+                        let (s1, s2) = chunk.as_slices();
+                        let mut consumed_now = 0usize;
+                        let mut gain_val = self.current_gain;
+                        let gain_step = self.gain_step;
+                        for &sample in s1.iter().chain(s2.iter()) {
+                            let gain = Self::step_gain_val(&mut gain_val, gain_step, 0.0);
+                            data[written] = T::from_sample(sample * gain);
+                            written += 1;
+                            consumed_now += 1;
+                            if gain <= 0.0 && consumed_now.is_multiple_of(self.channels) {
+                                break;
+                            }
+                        }
+                        chunk.commit(consumed_now);
+                        self.control
+                            .consumed_samples
+                            .fetch_add(consumed_now as u64, Ordering::Release);
+                    }
+                }
+                self.current_gain = 0.0;
+            }
+            data[written..].fill(silence);
+            return;
+        }
+
+        if self.starting_up || self.underrun_recovering {
+            let avail = self.consumer.slots();
+            let active = self.control.producer_active.load(Ordering::Acquire);
+            if avail >= self.refill_threshold || !active {
+                self.starting_up = false;
+                self.underrun_recovering = false;
+                self.current_gain = 0.0;
+            } else {
+                data.fill(silence);
+                return;
+            }
+        }
+
+        let target_vol = f32::from_bits(self.control.target_volume_bits.load(Ordering::Relaxed));
+        let avail = self.consumer.slots();
+        let to_read = (data.len().min(avail) / self.channels) * self.channels;
+
+        if to_read > 0 {
+            if let Ok(chunk) = self.consumer.read_chunk(to_read) {
+                let (s1, s2) = chunk.as_slices();
+                let mut gain_val = self.current_gain;
+                let gain_step = self.gain_step;
+                for (idx, &sample) in s1.iter().chain(s2.iter()).enumerate() {
+                    let gain = Self::step_gain_val(&mut gain_val, gain_step, target_vol);
+                    data[idx] = T::from_sample(sample * gain);
+                }
+                self.current_gain = gain_val;
+                chunk.commit_all();
+                self.control
+                    .consumed_samples
+                    .fetch_add(to_read as u64, Ordering::Release);
+            }
+        }
+
+        if to_read < data.len() {
+            data[to_read..].fill(silence);
+            if self.control.producer_active.load(Ordering::Acquire) {
+                self.control.underrun_count.fetch_add(1, Ordering::Relaxed);
+                self.underrun_recovering = true;
+                self.current_gain = 0.0;
+            }
+        }
+    }
+}
+
+fn run_render_producer(
+    mut mixer_rx: DynamicMixer<f32>,
+    mut producer: Producer<f32>,
+    control: Arc<AudioRingControl>,
+) {
+    while !control.shutdown.load(Ordering::Acquire) {
+        if !control.producer_active.load(Ordering::Acquire) {
+            std::thread::park_timeout(Duration::from_millis(10));
+            continue;
+        }
+
+        let avail = producer.slots();
+        if avail < 512 {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+
+        let to_write = avail.min(2048);
+        if let Ok(mut chunk) = producer.write_chunk_uninit(to_write) {
+            let (s1, s2) = chunk.as_mut_slices();
+            for slot in s1.iter_mut() {
+                slot.write(mixer_rx.next().unwrap_or(0.0));
+            }
+            for slot in s2.iter_mut() {
+                slot.write(mixer_rx.next().unwrap_or(0.0));
+            }
+            // SAFETY: Every element in both `s1` and `s2` was initialized above.
+            unsafe {
+                chunk.commit_all();
+            }
+            control
+                .produced_samples
+                .fetch_add(to_write as u64, Ordering::Release);
+        }
+    }
+}
+
 fn build_stream_with_config(
     device: &cpal::Device,
     device_id: &str,
@@ -543,7 +872,15 @@ fn build_stream_with_config(
     let (mixer_tx, mixer_rx) = dynamic_mixer::mixer::<f32>(channels, sample_rate);
     let callback_ticks = Arc::new(AtomicU64::new(0));
     let error_emitted = Arc::new(AtomicBool::new(false));
-    let mixer_rx = Arc::new(Mutex::new(mixer_rx));
+    let control = Arc::new(AudioRingControl::new());
+
+    let ring_capacity =
+        ((sample_rate as usize * channels as usize * RING_BUFFER_DURATION_MS) / 1000).max(4096);
+    let refill_threshold = ((sample_rate as usize * channels as usize * UNDERRUN_REFILL_MS) / 1000)
+        .min(ring_capacity / 2)
+        .max(256);
+    let (producer, consumer) = RingBuffer::<f32>::new(ring_capacity);
+    let mut consumer_opt = Some(consumer);
 
     let error_callback = move |err: cpal::StreamError| {
         if !error_emitted.swap(true, Ordering::AcqRel) {
@@ -558,21 +895,19 @@ fn build_stream_with_config(
     macro_rules! build_typed_stream {
         ($sample_ty:ty, $silence:expr) => {{
             let ticks = callback_ticks.clone();
-            let rx = mixer_rx.clone();
+            let mut cb_state = CallbackState::new(
+                consumer_opt
+                    .take()
+                    .expect("ring buffer consumer already moved"),
+                control.clone(),
+                channels,
+                refill_threshold,
+            );
             device.build_output_stream::<$sample_ty, _, _>(
                 &stream_config,
                 move |data, _| {
                     ticks.fetch_add(1, Ordering::Relaxed);
-                    let mut guard = match rx.lock() {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    for slot in data.iter_mut() {
-                        *slot = guard
-                            .next()
-                            .map(CpalSample::from_sample)
-                            .unwrap_or($silence);
-                    }
+                    cb_state.fill_output(data, $silence);
                 },
                 error_callback,
                 None,
@@ -599,6 +934,12 @@ fn build_stream_with_config(
         .play()
         .map_err(|e| format!("stream.play failed: {e}"))?;
 
+    let render_control = control.clone();
+    let render_thread = std::thread::Builder::new()
+        .name("neap-audio-render".into())
+        .spawn(move || run_render_producer(mixer_rx, producer, render_control))
+        .map_err(|e| format!("Failed to spawn audio render thread: {e}"))?;
+
     Ok(OpenedCpalDevice {
         info: ActiveOutputInfo {
             device_id: device_id.trim().to_string(),
@@ -609,6 +950,8 @@ fn build_stream_with_config(
         },
         mixer: mixer_tx,
         callback_ticks,
+        control,
+        render_thread,
         stream,
     })
 }
@@ -786,5 +1129,83 @@ mod tests {
             drop(sink);
             drop(stream);
         }
+    }
+
+    #[test]
+    fn test_ring_callback_flush_pause_and_underrun_hysteresis() {
+        let control = Arc::new(AudioRingControl::new());
+        let (mut producer, consumer) = RingBuffer::<f32>::new(4096);
+        let refill_threshold = 256;
+        let mut cb = CallbackState::new(consumer, control.clone(), 2, refill_threshold);
+
+        // Push 512 samples of 0.5 and activate playback
+        for _ in 0..512 {
+            producer.push(0.5).unwrap();
+        }
+        control.produced_samples.store(512, Ordering::Release);
+        control.paused_or_muted.store(false, Ordering::Release);
+        control.producer_active.store(true, Ordering::Release);
+
+        let mut out = [0.0f32; 256];
+        cb.fill_output(&mut out, 0.0f32);
+        assert!(out[255] > 0.1, "expected ramped audio output");
+        assert_eq!(control.underrun_count.load(Ordering::Relaxed), 0);
+
+        // Pause must preserve remaining samples and output silence after fade-out
+        control.paused_or_muted.store(true, Ordering::Release);
+        cb.fill_output(&mut out, 0.0f32);
+        cb.fill_output(&mut out, 0.0f32);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        // Flush epoch must discard all remaining samples in O(1) and enter silent startup pre-fill
+        // without recording a spurious startup underrun.
+        control.flush_epoch.fetch_add(1, Ordering::AcqRel);
+        control.paused_or_muted.store(false, Ordering::Release);
+        cb.fill_output(&mut out, 0.0f32);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(control.underrun_count.load(Ordering::Relaxed), 0);
+
+        // Push exactly refill_threshold samples so playback starts, then drain past the end to
+        // trigger a real mid-stream underrun.
+        for _ in 0..256 {
+            producer.push(0.5).unwrap();
+        }
+        control.produced_samples.fetch_add(256, Ordering::Release);
+        cb.fill_output(&mut out, 0.0f32);
+        assert!(out[255] > 0.1, "expected audio to start after pre-fill");
+        assert_eq!(control.underrun_count.load(Ordering::Relaxed), 0);
+
+        // Next callback with empty ring while producer is active triggers a real underrun.
+        cb.fill_output(&mut out, 0.0f32);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(control.underrun_count.load(Ordering::Relaxed), 1);
+
+        // During underrun_recovering, pushing fewer than refill_threshold samples stays silent
+        for _ in 0..128 {
+            producer.push(0.5).unwrap();
+        }
+        control.produced_samples.fetch_add(128, Ordering::Release);
+        cb.fill_output(&mut out, 0.0f32);
+        assert!(
+            out.iter().all(|&s| s == 0.0),
+            "must wait for refill_threshold before resuming"
+        );
+
+        // Once >= refill_threshold samples are available, playback resumes cleanly
+        for _ in 0..256 {
+            producer.push(0.5).unwrap();
+        }
+        control.produced_samples.fetch_add(256, Ordering::Release);
+        cb.fill_output(&mut out, 0.0f32);
+        assert!(out[255] > 0.1, "expected audio to resume after refill");
+
+        // When producer_active becomes false (track end), remaining samples drain to 0 without underrun.
+        control.producer_active.store(false, Ordering::Release);
+        cb.fill_output(&mut out, 0.0f32);
+        assert_eq!(
+            control.produced_samples.load(Ordering::Acquire),
+            control.consumed_samples.load(Ordering::Acquire)
+        );
+        assert_eq!(control.underrun_count.load(Ordering::Relaxed), 1);
     }
 }

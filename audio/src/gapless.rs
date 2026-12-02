@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 const GEN_MASK: u64 = 0xF_FFFF;
 const SAMPLE_MASK: u64 = (1u64 << 44) - 1;
+const CLOCK_BATCH_MASK: u64 = 1023;
 
 /// Prepared decoder ready for instant gapless or manual promotion.
 pub struct PreparedTrack {
@@ -175,11 +176,13 @@ impl GaplessSource {
 }
 
 impl Iterator for GaplessSource {
-    type Item = i16;
+    type Item = f32;
 
     #[inline]
-    fn next(&mut self) -> Option<i16> {
+    fn next(&mut self) -> Option<f32> {
         if self.current.source.is_exhausted() && !self.try_advance_to_next() {
+            self.clock
+                .record_samples(self.current.generation, self.local_samples);
             return None;
         }
 
@@ -187,6 +190,8 @@ impl Iterator for GaplessSource {
             Some(s) => s,
             None => {
                 if !self.try_advance_to_next() {
+                    self.clock
+                        .record_samples(self.current.generation, self.local_samples);
                     return None;
                 }
                 self.current.source.next()?
@@ -194,13 +199,17 @@ impl Iterator for GaplessSource {
         };
 
         self.local_samples += 1;
-        self.clock
-            .record_samples(self.current.generation, self.local_samples);
+        if (self.local_samples & CLOCK_BATCH_MASK) == 0 {
+            self.clock
+                .record_samples(self.current.generation, self.local_samples);
+        }
 
         // Immediately swap to the prepared next track when the final sample of the
         // current track has been yielded so `UniformSourceIterator::bootstrap` sees
         // the incoming track's channel count, sample rate, and frame length.
         if self.current.source.is_exhausted() {
+            self.clock
+                .record_samples(self.current.generation, self.local_samples);
             let _ = self.try_advance_to_next();
         }
 

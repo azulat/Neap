@@ -178,6 +178,20 @@ impl PlaybackQueue {
             .or_else(|| self.current_index.and_then(|idx| self.tracks.get(idx)))
     }
 
+    /// Clear the active track and finished queue context (preserving shuffle/repeat preferences)
+    /// when the final track in the queue finishes playing naturally.
+    pub fn clear_finished(&mut self) {
+        self.current_manual_track = None;
+        self.current_index = None;
+        self.tracks.clear();
+        self.manual_queue.clear();
+        self.shuffle_indices.clear();
+        self.next_shuffle_indices = None;
+        self.shuffle_pos = 0;
+        self.context_label = None;
+        self.history.clear();
+    }
+
     pub fn current_index(&self) -> Option<usize> {
         self.current_index
     }
@@ -1345,5 +1359,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 2]
         );
+    }
+
+    #[test]
+    fn test_clear_finished_after_queue_ends() {
+        let mut queue = PlaybackQueue::new();
+        queue.set_tracks(create_dummy_tracks(2), Some(1));
+        queue.set_context_label(Some("Album".to_string()));
+        assert_eq!(queue.current_track().unwrap().id, 1);
+
+        assert!(queue.advance_next(true).is_none());
+        queue.clear_finished();
+        assert!(queue.current_track().is_none());
+        assert!(queue.current_index().is_none());
+        assert!(queue.context_upcoming().is_empty());
+        assert!(queue.is_empty());
+        assert!(queue.context_label().is_none());
     }
 }

@@ -22,7 +22,7 @@ pub struct SymphoniaSource {
     decoder: Box<dyn Decoder>,
     format: Box<dyn FormatReader>,
     total_duration: Option<Duration>,
-    buffer: SampleBuffer<i16>,
+    buffer: SampleBuffer<f32>,
     spec: SignalSpec,
     current_frame_offset: usize,
     track_id: u32,
@@ -109,9 +109,9 @@ impl SymphoniaSource {
             }
         };
 
-        let spec = decoded.spec().to_owned();
-        let buffer = Self::get_buffer(decoded, &spec);
-
+        let mut spec = decoded.spec().to_owned();
+        let mut buffer = Self::alloc_buffer(decoded.capacity(), &spec);
+        Self::fill_buffer_into(&mut buffer, &mut spec, decoded);
         let mut src = Self {
             decoder,
             format: probed.format,
@@ -167,8 +167,7 @@ impl SymphoniaSource {
                 self.exhausted = true;
                 return false;
             };
-            decoded.spec().clone_into(&mut self.spec);
-            self.buffer = Self::get_buffer(decoded, &self.spec);
+            Self::fill_buffer_into(&mut self.buffer, &mut self.spec, decoded);
             self.current_frame_offset = 0;
             if !self.buffer.samples().is_empty() {
                 return true;
@@ -176,11 +175,23 @@ impl SymphoniaSource {
         }
     }
 
-    fn get_buffer(decoded: AudioBufferRef, spec: &SignalSpec) -> SampleBuffer<i16> {
-        let duration = units::Duration::from(decoded.capacity() as u64);
-        let mut buffer = SampleBuffer::<i16>::new(duration, *spec);
+    fn alloc_buffer(frame_capacity: usize, spec: &SignalSpec) -> SampleBuffer<f32> {
+        let duration = units::Duration::from(frame_capacity.max(1) as u64);
+        SampleBuffer::<f32>::new(duration, *spec)
+    }
+
+    fn fill_buffer_into(
+        buffer: &mut SampleBuffer<f32>,
+        spec: &mut SignalSpec,
+        decoded: AudioBufferRef<'_>,
+    ) {
+        let new_spec = *decoded.spec();
+        let needed_samples = decoded.capacity() * new_spec.channels.count();
+        if new_spec != *spec || needed_samples > buffer.capacity() {
+            *spec = new_spec;
+            *buffer = Self::alloc_buffer(decoded.capacity(), spec);
+        }
         buffer.copy_interleaved_ref(decoded);
-        buffer
     }
 
     fn refine_position(&mut self, seek_res: SeekedTo) -> Result<(), SeekError> {
@@ -218,18 +229,17 @@ impl SymphoniaSource {
         let decoded = decoded.map_err(|_| SeekError::NotSupported {
             underlying_source: "Symphonia::decode",
         })?;
-        decoded.spec().clone_into(&mut self.spec);
-        self.buffer = Self::get_buffer(decoded, &self.spec);
+        Self::fill_buffer_into(&mut self.buffer, &mut self.spec, decoded);
         self.current_frame_offset = samples_to_pass as usize * self.channels() as usize;
         Ok(())
     }
 }
 
 impl Iterator for SymphoniaSource {
-    type Item = i16;
+    type Item = f32;
 
     #[inline]
-    fn next(&mut self) -> Option<i16> {
+    fn next(&mut self) -> Option<f32> {
         if self.exhausted {
             return None;
         }

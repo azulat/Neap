@@ -2882,6 +2882,8 @@ impl Neap {
                     if let Some(next_track) = self.playback.queue.advance_next(true).cloned() {
                         return self.play_resolved_track(next_track);
                     }
+                    self.playback.queue.clear_finished();
+                    self.playback.cover_handle = None;
                     self.sync_os_media(false, true);
                     self.persist_settings(true);
                     self.persist_queue_async();

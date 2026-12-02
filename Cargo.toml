@@ -58,6 +58,7 @@ open = "5.3"
 symphonia = { version = "0.5", features = ["flac", "aac", "isomp4", "pcm"] }
 rodio = { version = "0.20", default-features = false, features = ["flac", "symphonia-flac", "symphonia-aac", "symphonia-isomp4"] }
 cpal = "0.15"
+rtrb = "0.3"
 
 [dependencies]
 api = { workspace = true }

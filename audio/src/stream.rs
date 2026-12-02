@@ -6,6 +6,7 @@
 //! Also provides instant random-access seeking by maintaining a pinned initial
 //! header (SEEKTABLE / metadata) and requesting HTTP Range streams for distant jumps.
 
+use std::collections::VecDeque;
 use std::io::{Read, Result, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -18,7 +19,7 @@ struct BufferInner {
 
     /// Active sliding window of downloaded audio data.
     window_offset: u64,
-    window: Vec<u8>,
+    window: VecDeque<u8>,
     keep_behind_bytes: usize,
 
     total_len: Option<u64>,
@@ -79,7 +80,7 @@ impl StreamBufferWriter {
                 guard.header.extend_from_slice(&chunk[..take]);
             }
 
-            guard.window.extend_from_slice(chunk);
+            guard.window.extend(chunk.iter().copied());
         }
         cvar.notify_all();
     }
@@ -154,10 +155,12 @@ impl StreamBufferWriter {
 
     pub fn get_buffered_data(&self) -> Vec<u8> {
         let (lock, _) = &*self.inner;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .window
-            .clone()
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (s1, s2) = guard.window.as_slices();
+        let mut out = Vec::with_capacity(s1.len() + s2.len());
+        out.extend_from_slice(s1);
+        out.extend_from_slice(s2);
+        out
     }
 
     /// Retrieve and clear any pending range seek request from the reader,
@@ -280,7 +283,7 @@ impl StreamReader {
                 header: Vec::with_capacity(header_cap),
                 header_cap,
                 window_offset: 0,
-                window: Vec::with_capacity(initial_cap),
+                window: VecDeque::with_capacity(initial_cap),
                 keep_behind_bytes,
                 total_len,
                 seek_request: None,
@@ -338,6 +341,23 @@ impl Drop for StreamReader {
     }
 }
 
+#[inline]
+fn copy_vecdeque_slice(deque: &VecDeque<u8>, offset: usize, dst: &mut [u8]) {
+    let (s1, s2) = deque.as_slices();
+    let len = dst.len();
+    if offset < s1.len() {
+        let take1 = len.min(s1.len() - offset);
+        dst[..take1].copy_from_slice(&s1[offset..offset + take1]);
+        if take1 < len {
+            let rem = len - take1;
+            dst[take1..].copy_from_slice(&s2[..rem]);
+        }
+    } else {
+        let off2 = offset - s1.len();
+        dst.copy_from_slice(&s2[off2..off2 + len]);
+    }
+}
+
 impl Read for StreamReader {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         if buf.is_empty() {
@@ -374,8 +394,7 @@ impl Read for StreamReader {
                 let offset_in_window = (pos - guard.window_offset) as usize;
                 let available = guard.window.len() - offset_in_window;
                 let to_read = buf.len().min(available);
-                buf[..to_read]
-                    .copy_from_slice(&guard.window[offset_in_window..offset_in_window + to_read]);
+                copy_vecdeque_slice(&guard.window, offset_in_window, &mut buf[..to_read]);
                 self.position += to_read as u64;
                 guard.reader_pos = self.position;
 
@@ -764,5 +783,45 @@ mod tests {
         assert!(writer2.has_active_readers());
         drop(cloned);
         assert!(!writer2.has_active_readers());
+    }
+
+    #[test]
+    fn test_stream_buffer_vecdeque_compaction_and_wraparound() {
+        let total_len = 40 * 1024 * 1024u64; // > 35 MB triggers sliding window compaction
+        let keep_behind = 256 * 1024;
+        let (writer, mut reader) = StreamReader::new(Some(total_len), keep_behind);
+
+        // Append 1 MB in 256 KB chunks with distinct byte tags
+        for chunk_idx in 0..4u8 {
+            writer.append(&vec![chunk_idx + 1; 256 * 1024]);
+        }
+
+        // Read past keep_behind + 256 KB so drain(0..discard) runs on VecDeque
+        let mut read_buf = vec![0u8; 600 * 1024];
+        let mut total_read = 0usize;
+        while total_read < read_buf.len() {
+            let n = reader.read(&mut read_buf[total_read..]).unwrap();
+            assert!(n > 0);
+            total_read += n;
+        }
+        assert_eq!(read_buf[0], 1);
+        assert_eq!(read_buf[256 * 1024], 2);
+        assert_eq!(read_buf[512 * 1024], 3);
+
+        // Append more data after drain to exercise VecDeque wrap-around two-slice reads
+        writer.append(&vec![0xABu8; 256 * 1024]);
+        writer.finish();
+
+        let mut tail = vec![0u8; 700 * 1024];
+        let mut tail_read = 0usize;
+        while tail_read < tail.len() {
+            let n = reader.read(&mut tail[tail_read..]).unwrap();
+            if n == 0 {
+                break;
+            }
+            tail_read += n;
+        }
+        assert!(tail_read > 0);
+        assert_eq!(tail[tail_read - 1], 0xAB);
     }
 }

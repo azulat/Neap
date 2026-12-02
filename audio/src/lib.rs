@@ -21,7 +21,8 @@ pub mod stream;
 pub use gapless::{GaplessClock, GaplessInternalEvent, GaplessSource, PreparedTrack};
 pub use output::{
     enumerate_output_snapshot, ActiveOutputInfo, AudioOutputDevice, ManagedOutputStream,
-    MonitorAction, OutputDeviceSelection, OutputSnapshot, OutputStreamFailure,
+    MonitorAction, OutputDeviceSelection, OutputPlaybackControl, OutputSnapshot,
+    OutputStreamFailure,
 };
 pub use source::SymphoniaSource;
 pub use stream::{StreamBufferWriter, StreamReader};
@@ -708,6 +709,7 @@ fn spawn_progressive_playback(
     duration_secs: Option<u64>,
     http: Client,
     sink: Arc<Mutex<Option<Sink>>>,
+    playback_control: Option<OutputPlaybackControl>,
     event_tx: mpsc::Sender<AudioEvent>,
     is_playing: Arc<AtomicBool>,
     writer_slot: Arc<Mutex<Option<StreamBufferWriter>>>,
@@ -801,6 +803,10 @@ fn spawn_progressive_playback(
                     if let Some(ref s) = *s_guard {
                         s.append(gapless_src);
                         s.play();
+                        if let Some(ref ctrl) = playback_control {
+                            ctrl.set_playback_active(true);
+                            ctrl.set_paused(false);
+                        }
                         true
                     } else {
                         false
@@ -1113,7 +1119,10 @@ impl EngineOutput {
         match ManagedOutputStream::open(&self.preferred, sid, error_tx.clone()) {
             Ok(stream) => {
                 let new_sink = stream.create_sink();
-                new_sink.set_volume(self.volume);
+                new_sink.set_volume(1.0);
+                stream.set_volume(self.volume);
+                stream.set_paused(true);
+                stream.set_playback_active(false);
                 *self.sink.lock().unwrap() = Some(new_sink);
                 self.last_callback_ticks = stream.callback_ticks();
                 self.stalled_ticks = 0;
@@ -1132,6 +1141,11 @@ impl EngineOutput {
     }
 
     fn drop_stream(&mut self) {
+        if let Some(ref stream) = self.active_output {
+            stream.set_playback_active(false);
+            stream.set_paused(true);
+            stream.flush();
+        }
         if let Some(old_sink) = self.sink.lock().unwrap().take() {
             old_sink.stop();
         }
@@ -1151,8 +1165,10 @@ impl EngineOutput {
         let Some(ref stream) = self.active_output else {
             return false;
         };
+        stream.set_playback_active(false);
+        stream.set_paused(true);
         let new_sink = stream.create_sink();
-        new_sink.set_volume(self.volume);
+        new_sink.set_volume(1.0);
         {
             let mut guard = self.sink.lock().unwrap();
             if let Some(old) = guard.take() {
@@ -1160,6 +1176,7 @@ impl EngineOutput {
             }
             *guard = Some(new_sink);
         }
+        stream.flush();
         self.last_callback_ticks = stream.callback_ticks();
         self.stalled_ticks = 0;
         true
@@ -1167,9 +1184,47 @@ impl EngineOutput {
 
     fn set_volume(&mut self, vol: f32) {
         self.volume = vol.clamp(0.0, 1.5);
-        if let Some(ref s) = *self.sink.lock().unwrap() {
-            s.set_volume(self.volume);
+        if let Some(ref stream) = self.active_output {
+            stream.set_volume(self.volume);
         }
+    }
+
+    fn set_playing_state(&self, playing: bool) {
+        if let Some(ref stream) = self.active_output {
+            if playing {
+                stream.set_paused(false);
+                stream.set_playback_active(true);
+            } else {
+                stream.set_paused(true);
+                stream.set_playback_active(false);
+            }
+        }
+    }
+
+    fn flush_output(&self) {
+        if let Some(ref stream) = self.active_output {
+            stream.set_playback_active(false);
+            stream.set_paused(true);
+            stream.flush();
+        }
+    }
+
+    fn buffered_samples(&self) -> usize {
+        self.active_output
+            .as_ref()
+            .map_or(0, |s| s.buffered_samples())
+    }
+
+    fn buffered_duration(&self) -> Duration {
+        self.active_output
+            .as_ref()
+            .map_or(Duration::ZERO, |s| s.buffered_duration())
+    }
+
+    fn take_underrun_count(&self) -> u64 {
+        self.active_output
+            .as_ref()
+            .map_or(0, |s| s.take_underrun_count())
     }
 
     fn check_watchdog(&mut self, is_playing: bool, sink_empty: bool) -> Option<String> {
@@ -1237,11 +1292,13 @@ fn current_playback_position(
     clock: &GaplessClock,
     current_generation: u64,
     current_stream: Option<&ActiveStreamMeta>,
+    buffered_duration: Duration,
 ) -> Duration {
     let base = Duration::from_millis(base_position_ms.load(Ordering::SeqCst));
     let elapsed = clock
         .position_for_generation(current_generation)
-        .unwrap_or(Duration::ZERO);
+        .unwrap_or(Duration::ZERO)
+        .saturating_sub(buffered_duration);
     let mut pos = base + elapsed;
     if let Some(meta) = current_stream {
         if let Some(dur) = meta.duration_secs {
@@ -1313,6 +1370,10 @@ fn start_progressive_on_current_output(
 
     output.desired_playing = true;
     output.pending_resume_position = None;
+    let playback_control = output
+        .active_output
+        .as_ref()
+        .and_then(|s| s.playback_control());
     *active_playback = Some(spawn_progressive_playback(
         meta.track_id,
         generation,
@@ -1322,6 +1383,7 @@ fn start_progressive_on_current_output(
         meta.duration_secs,
         http.clone(),
         output.sink.clone(),
+        playback_control,
         event_tx.clone(),
         is_playing.clone(),
         active_writer.clone(),
@@ -1360,6 +1422,7 @@ async fn handle_output_disconnect(
             clock,
             current_generation,
             current_stream.as_ref(),
+            output.buffered_duration(),
         )
     });
 
@@ -1432,6 +1495,7 @@ async fn switch_output_stream(
             clock,
             current_generation,
             current_stream.as_ref(),
+            output.buffered_duration(),
         )
     });
 
@@ -1762,10 +1826,23 @@ fn run_audio_thread(
                         }
 
                         if is_playing.load(Ordering::SeqCst) {
-                            let is_empty = {
+                            let underruns = output.take_underrun_count();
+                            if underruns > 0 {
+                                warn!("Audio output ring buffer experienced {underruns} underrun(s)");
+                            }
+
+                            let sink_empty = {
                                 let guard = output.sink.lock().unwrap();
                                 guard.as_ref().is_none_or(|s| s.empty())
                             };
+                            if sink_empty {
+                                // Stop pumping DynamicMixer silence into the ring buffer so the
+                                // remaining decoded tail drains cleanly to 0 before TrackEnded.
+                                if let Some(ref stream) = output.active_output {
+                                    stream.set_playback_active(false);
+                                }
+                            }
+                            let is_empty = sink_empty && output.buffered_samples() == 0;
 
                             if !transitioned_now {
                                 if let Some(stall_reason) = output.check_watchdog(true, is_empty) {
@@ -1801,6 +1878,7 @@ fn run_audio_thread(
                                 &clock,
                                 current_generation,
                                 current_stream.as_ref(),
+                                output.buffered_duration(),
                             );
                             if let Some(ref meta) = current_stream {
                                 let rem_ms = compute_remaining_ms(meta.duration_secs, total_pos);
@@ -1834,6 +1912,7 @@ fn run_audio_thread(
                                 .await;
 
                             if is_empty && !transitioned_now {
+                                output.set_playing_state(false);
                                 is_playing.store(false, Ordering::SeqCst);
                                 output.desired_playing = false;
                                 output.pending_resume_position = None;
@@ -2239,6 +2318,7 @@ fn run_audio_thread(
                                 s.append(gapless_src);
                                 s.play();
                             }
+                            output.set_playing_state(true);
                             output.desired_playing = true;
                             output.pending_resume_position = None;
                             is_playing.store(true, Ordering::SeqCst);
@@ -2276,6 +2356,7 @@ fn run_audio_thread(
                 }
 
                 AudioCommand::Pause => {
+                    output.set_playing_state(false);
                     if let Some(ref s) = *output.sink.lock().unwrap() {
                         s.pause();
                     }
@@ -2348,6 +2429,7 @@ fn run_audio_thread(
                         }
                     };
                     if has_sink_audio {
+                        output.set_playing_state(true);
                         output.desired_playing = true;
                         output.stalled_ticks = 0;
                         if let Some(ref stream) = output.active_output {
@@ -2363,6 +2445,7 @@ fn run_audio_thread(
                             &clock,
                             current_generation,
                             Some(&meta),
+                            output.buffered_duration(),
                         );
                         let _ = event_tx
                             .send(AudioEvent::StateChanged(PlaybackStatus::Buffering))
@@ -2413,6 +2496,7 @@ fn run_audio_thread(
                     if let Some(ref s) = *output.sink.lock().unwrap() {
                         s.stop();
                     }
+                    output.flush_output();
                     is_playing.store(false, Ordering::SeqCst);
                     let _ = event_tx
                         .send(AudioEvent::Position {
@@ -2686,9 +2770,9 @@ mod tests {
         assert_eq!(source.channels(), 1);
         assert_eq!(source.sample_rate(), 44100);
 
-        let samples: Vec<i16> = source.collect();
+        let samples: Vec<f32> = source.collect();
         assert_eq!(samples.len(), 5 * 44100);
-        assert!(samples.iter().any(|&s| s.abs() > 1000));
+        assert!(samples.iter().any(|&s| s.abs() > 0.03));
     }
 
     #[test]
@@ -2713,11 +2797,11 @@ mod tests {
         });
 
         let source = SymphoniaSource::new(reader, Some("wav")).unwrap();
-        let samples: Vec<i16> = source.collect();
+        let samples: Vec<f32> = source.collect();
         dl_handle.join().unwrap();
 
         assert_eq!(samples.len(), 5 * 44100);
-        assert!(samples.iter().any(|&s| s.abs() > 1000));
+        assert!(samples.iter().any(|&s| s.abs() > 0.03));
     }
 
     #[test]
@@ -2729,7 +2813,7 @@ mod tests {
         let seek_target = Duration::from_secs(3);
         assert!(source.try_seek(seek_target).is_ok());
 
-        let remaining_samples: Vec<i16> = source.collect();
+        let remaining_samples: Vec<f32> = source.collect();
         let remaining_secs = remaining_samples.len() as f64 / 44100.0;
         assert!(
             (2.8..=3.2).contains(&remaining_secs),
@@ -2834,7 +2918,7 @@ mod tests {
         // Cancel preload before track A finishes
         *next_slot.lock().unwrap() = None;
 
-        let samples: Vec<i16> = gapless.collect();
+        let samples: Vec<f32> = gapless.collect();
         assert_eq!(samples.len(), 44100);
         assert!(evt_rx.try_recv().is_err());
     }
@@ -2902,7 +2986,7 @@ mod tests {
         );
 
         assert!(!is_promoted.load(Ordering::Acquire));
-        let samples: Vec<i16> = gapless.collect();
+        let samples: Vec<f32> = gapless.collect();
         assert_eq!(samples.len(), 2 * 44100);
         assert!(is_promoted.load(Ordering::Acquire));
     }
@@ -2949,8 +3033,8 @@ mod tests {
         let src_a = SymphoniaSource::new(reader_a, Some("wav")).unwrap();
         let src_b = SymphoniaSource::new(reader_b, Some("wav")).unwrap();
 
-        let samples_a: Vec<i16> = src_a.collect();
-        let samples_b: Vec<i16> = src_b.collect();
+        let samples_a: Vec<f32> = src_a.collect();
+        let samples_b: Vec<f32> = src_b.collect();
         assert_eq!(samples_a.len(), 44100);
         assert_eq!(samples_a, samples_b);
     }
